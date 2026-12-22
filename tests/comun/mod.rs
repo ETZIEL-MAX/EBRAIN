@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
+use std::time::Duration;
 
 use cerebro::config::{Config, Usuario};
 use cerebro::contexto::Contexto;
@@ -162,6 +163,7 @@ fn config_de(base: &str) -> Config {
     .unwrap();
     config.base = base.to_owned();
     config.conexiones_por_reserva = 2;
+    config.paso = Duration::ZERO;
     config
 }
 

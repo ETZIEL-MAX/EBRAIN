@@ -29,6 +29,10 @@ pub enum ErrorApi {
     Tardanza,
     /// Ya hay tantas subidas como se pueden atender.
     MuchasSubidas,
+    /// Ese token, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
+    MuchasBusquedas,
+    /// La base no terminó de buscar a tiempo.
+    BusquedaLenta,
     /// No se pudo guardar el original.
     DiscoCaido,
     BaseCaida,
@@ -94,6 +98,11 @@ impl From<ErrorBusqueda> for ErrorApi {
         match error {
             ErrorBusqueda::Sesion(error) => error.into(),
             ErrorBusqueda::ConsultaLarga => Self::NoValido("Escribe como máximo 500 caracteres."),
+            ErrorBusqueda::MuchasPalabras => {
+                Self::NoValido("Busca como máximo 16 palabras distintas.")
+            }
+            ErrorBusqueda::MuchasBusquedas => Self::MuchasBusquedas,
+            ErrorBusqueda::Tardanza => Self::BusquedaLenta,
             ErrorBusqueda::Base(causa) => Self::base_caida("Una búsqueda", &causa),
         }
     }
@@ -149,6 +158,17 @@ impl IntoResponse for ErrorApi {
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "5")],
                 cuerpo("Hay demasiadas subidas a la vez. Intenta de nuevo en unos segundos."),
+            )
+                .into_response(),
+            Self::MuchasBusquedas => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                cuerpo("Hay demasiadas búsquedas a la vez. Intenta de nuevo en un segundo."),
+            )
+                .into_response(),
+            Self::BusquedaLenta => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                cuerpo("La búsqueda tardó demasiado. Usa palabras más específicas."),
             )
                 .into_response(),
             Self::DiscoCaido => (

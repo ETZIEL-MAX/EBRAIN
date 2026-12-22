@@ -3,6 +3,8 @@
 //! El permiso se aplica dos veces: las funciones de la base (0005) solo devuelven
 //! identificadores de lo visible, y lo que hay en ellos se lee con RLS.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -12,6 +14,7 @@ use crate::sesion::{ErrorSesion, Sesion};
 
 const FICHAS_MAXIMAS: i32 = 10;
 const CONSULTA_MAXIMA: usize = 500;
+const PALABRAS_MAXIMAS: usize = 16;
 const TOKENS_POR_BUSQUEDA: usize = 1500;
 const TOKENS_POR_FRAGMENTO: usize = 800;
 const CARACTERES_POR_TOKEN: usize = 3;
@@ -62,6 +65,11 @@ pub struct FragmentoAbierto {
 pub enum ErrorBusqueda {
     Sesion(ErrorSesion),
     ConsultaLarga,
+    MuchasPalabras,
+    /// Ese sujeto, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
+    MuchasBusquedas,
+    /// La base no terminó a tiempo.
+    Tardanza,
     Base(sqlx::Error),
 }
 
@@ -73,8 +81,20 @@ impl From<ErrorSesion> for ErrorBusqueda {
 
 impl From<sqlx::Error> for ErrorBusqueda {
     fn from(error: sqlx::Error) -> Self {
-        Self::Base(error)
+        // `query_canceled`: pasó del límite que pone `leer_como`.
+        if tiene_codigo(&error, "57014") {
+            Self::Tardanza
+        } else {
+            Self::Base(error)
+        }
     }
+}
+
+fn tiene_codigo(error: &sqlx::Error, codigo: &str) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|este| este == codigo)
 }
 
 /// Se calcula igual para cualquier modelo, sin depender de ninguno.
@@ -84,32 +104,54 @@ pub fn tokens_aprox(texto: &str) -> usize {
 
 /// Hasta 10 fichas de lo publicado que esa sesión puede ver, de la más a la menos relevante.
 /// La lista completa, ya como JSON, no pasa de 1,500 tokens.
+///
+/// Varias palabras deben estar todas; entre comillas, juntas. «OR» separa alternativas y «-»
+/// antes de una palabra la excluye.
 pub async fn buscar(
     contexto: &Contexto,
     sesion: &Sesion,
     consulta: &str,
 ) -> Result<Vec<Ficha>, ErrorBusqueda> {
-    // PostgreSQL no admite el carácter nulo.
-    let consulta = consulta.replace(char::is_control, " ");
-    let consulta = consulta.trim();
-    if consulta.chars().count() > CONSULTA_MAXIMA {
-        return Err(ErrorBusqueda::ConsultaLarga);
+    let consulta = interpretar(consulta)?;
+    if consulta.is_empty() {
+        // Un token revocado se rechaza aunque no haya nada que buscar.
+        contexto.bases.leer_sesion(sesion).await?;
+        return Ok(Vec::new());
     }
+    let turno = contexto
+        .busquedas
+        .tomar(sesion.sujeto)
+        .ok_or(ErrorBusqueda::MuchasBusquedas)?;
+    // En su propia tarea: si quien busca se desconecta, la base sigue ocupada y el turno no
+    // debe quedar libre antes de tiempo.
+    let (contexto, sesion) = (contexto.clone(), sesion.clone());
+    let filas = tokio::spawn(async move {
+        let _turno = turno;
+        encontrar(&contexto, &sesion, &consulta).await
+    })
+    .await
+    .map_err(|error| sqlx::Error::Io(error.into()))??;
+    Ok(fichas(&filas))
+}
 
+async fn encontrar(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    consulta: &str,
+) -> Result<Vec<Fila>, ErrorBusqueda> {
     let mut tx = contexto.bases.leer_sesion(sesion).await?;
     // Cada forma de leer el texto encuentra palabras que la otra no: «facturación» y
     // «facturaciones» coinciden solo con acentos; «antigüedad» y «antiguedad», solo sin ellos.
-    let filas: Vec<Fila> = sqlx::query_as(
+    let filas = sqlx::query_as(
         "SELECT f.id AS fragmento, d.id AS documento, d.titulo, f.ubicacion::text AS ubicacion,
                 to_char(d.creado AT TIME ZONE $3, 'YYYY-MM-DD') AS fecha,
-                ts_headline('spanish', t.texto, q.palabras, $4) AS con_acentos,
-                ts_headline('espanol_sin_acentos', t.texto, q.palabras, $4) AS sin_acentos
+                ts_headline('spanish', t.texto, q.marcas, $4) AS con_acentos,
+                ts_headline('espanol_sin_acentos', t.texto, q.marcas, $4) AS sin_acentos
          FROM buscar_candidatos($1, $2) c
          JOIN fragmentos f ON f.id = c.id
          JOIN documentos d ON d.id = f.documento_id
          CROSS JOIN LATERAL (SELECT translate(f.texto, $5, '  ') AS texto) t
-         CROSS JOIN (SELECT websearch_to_tsquery('spanish', $1)
-                            || websearch_to_tsquery('espanol_sin_acentos', $1) AS palabras) q
+         CROSS JOIN interpretar_consulta($1) q
          ORDER BY c.rango DESC, d.creado DESC, f.id",
     )
     .bind(consulta)
@@ -120,8 +162,83 @@ pub async fn buscar(
     ))
     .bind(format!("{ABRE}{CIERRA}"))
     .fetch_all(&mut *tx)
-    .await?;
-    Ok(fichas(&filas))
+    .await;
+    // Devuelve la conexión antes que el turno.
+    tx.rollback().await?;
+    match filas {
+        // `program_limit_exceeded`: nada coincide con algo tan enredado.
+        Err(error) if tiene_codigo(&error, "54000") => Ok(Vec::new()),
+        filas => Ok(filas?),
+    }
+}
+
+/// Lo que se escribió, como lo espera `interpretar_consulta`: un término por renglón y uno
+/// vacío entre alternativas. Sin nada que buscar queda vacío.
+fn interpretar(consulta: &str) -> Result<String, ErrorBusqueda> {
+    if consulta.trim().chars().count() > CONSULTA_MAXIMA {
+        return Err(ErrorBusqueda::ConsultaLarga);
+    }
+    let consulta = sin_guiones_sueltos(&consulta.replace(char::is_control, " "));
+    let mut palabras = HashSet::new();
+    let mut alternativas = vec![Vec::new()];
+    let mut resto = consulta.trim_start();
+    while !resto.is_empty() {
+        let (excluye, sin_guion) = match resto.strip_prefix('-') {
+            Some(sin_guion) => ("-", sin_guion),
+            None => ("", resto),
+        };
+        let (texto, siguiente) = match sin_guion.strip_prefix('"') {
+            Some(frase) => frase.split_once('"').unwrap_or((frase, "")),
+            None => sin_guion.split_at(
+                sin_guion
+                    .find(|c: char| c.is_whitespace() || c == '"')
+                    .unwrap_or(sin_guion.len()),
+            ),
+        };
+        if resto.starts_with(texto) && texto.eq_ignore_ascii_case("or") {
+            alternativas.push(Vec::new());
+        } else {
+            let texto = texto.to_lowercase();
+            let sueltas = texto.split(|c: char| !c.is_alphanumeric());
+            palabras.extend(sueltas.filter(|p| !p.is_empty()).map(str::to_owned));
+            let termino = format!("{excluye}{texto}");
+            let actual = alternativas.last_mut().expect("empieza con una");
+            // Lo que no trae letras ni números no busca nada.
+            if texto.contains(char::is_alphanumeric) && !actual.contains(&termino) {
+                actual.push(termino);
+            }
+        }
+        resto = siguiente.trim_start();
+    }
+    if palabras.len() > PALABRAS_MAXIMAS {
+        return Err(ErrorBusqueda::MuchasPalabras);
+    }
+    // Con solo exclusiones no hay nada que buscar.
+    alternativas.retain(|terminos| terminos.iter().any(|t| !t.starts_with('-')));
+    let alternativas: Vec<String> = alternativas.iter().map(|t| t.join("\n")).collect();
+    Ok(alternativas.join("\n\n"))
+}
+
+/// Deja solo los guiones que excluyen o unen: uno normal junto a una palabra. Los demás son
+/// adorno y separan, igual que en el texto guardado.
+fn sin_guiones_sueltos(texto: &str) -> String {
+    // El primero, después del normal, es el guion invisible que solo marca dónde partir.
+    let guion = |c: &char| "-\u{ad}‐‑‒–—―−﹘﹣－".contains(*c);
+    let caracteres: Vec<char> = texto.chars().collect();
+    let es_guion = |i: usize| caracteres.get(i).is_some_and(guion);
+    caracteres
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let solo = c == '-' && !es_guion(i + 1) && (i == 0 || !es_guion(i - 1));
+            let junto = caracteres.get(i + 1).is_some_and(|c| !c.is_whitespace());
+            if guion(&c) && !(solo && junto) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Un fragmento con su fuente, o `None` si no existe, no lo puede ver, es de una versión
@@ -143,6 +260,7 @@ pub async fn abrir_fragmento(
     .bind(&contexto.zona_horaria)
     .fetch_optional(&mut *tx)
     .await?;
+    tx.rollback().await?;
     Ok(fila.map(|(documento, titulo, ubicacion, fecha, texto)| {
         ajustar_fragmento(FragmentoAbierto {
             documento,
@@ -246,6 +364,8 @@ fn ubicacion_legible(ubicacion: &str) -> String {
 struct Marcado {
     texto: Vec<char>,
     marcas: Vec<(usize, usize)>,
+    /// La palabra de cada marca, como número: las iguales tienen el mismo.
+    palabras: Vec<usize>,
 }
 
 impl Marcado {
@@ -257,6 +377,13 @@ impl Marcado {
             este.marcas.extend(otro.marcas);
             este.marcas.sort_unstable();
             este.marcas.dedup();
+        }
+        let mut numeros = HashMap::new();
+        for &(inicio, fin) in &este.marcas {
+            let palabra: String = este.texto[inicio..fin].iter().collect();
+            let siguiente = numeros.len();
+            let numero = *numeros.entry(palabra.to_lowercase()).or_insert(siguiente);
+            este.palabras.push(numero);
         }
         este
     }
@@ -285,7 +412,11 @@ impl Marcado {
         if texto.last() == Some(&' ') {
             texto.pop();
         }
-        Self { texto, marcas }
+        Self {
+            texto,
+            marcas,
+            palabras: Vec::new(),
+        }
     }
 
     /// Hasta `maximo` caracteres, con «…» donde se cortó. Elige la parte con más palabras
@@ -322,31 +453,42 @@ impl Marcado {
         extracto
     }
 
+    /// Recorre las marcas una sola vez: cada una entra y sale de la ventana a lo más una vez.
     fn mejor_tramo(&self, ancho: usize) -> (usize, usize) {
-        let mut mejor = (0, 0);
-        let mut mas = 0;
-        for (i, &(inicio, fin)) in self.marcas.iter().enumerate() {
-            let mut palabras = Vec::new();
-            let mut ultima = fin;
-            for &(otra, su_fin) in &self.marcas[i..] {
-                if su_fin > inicio + ancho {
-                    break;
-                }
-                let palabra: String = self.texto[otra..su_fin].iter().collect();
-                let palabra = palabra.to_lowercase();
-                if !palabras.contains(&palabra) {
-                    palabras.push(palabra);
-                    ultima = ultima.max(su_fin);
-                }
+        let palabras = &self.palabras;
+        // Cuántas veces está cada palabra en la ventana, que va de `i` a `hasta`.
+        let mut veces = vec![0_usize; self.marcas.len()];
+        let mut distintas = 0;
+        let mut hasta = 0;
+        let mut mejor = (0, 0, 0);
+        for (i, &(inicio, _)) in self.marcas.iter().enumerate() {
+            while hasta < self.marcas.len() && self.marcas[hasta].1 <= inicio + ancho {
+                distintas += usize::from(veces[palabras[hasta]] == 0);
+                veces[palabras[hasta]] += 1;
+                hasta += 1;
             }
-            // Una palabra más larga que el extracto también cuenta: se muestra su principio.
-            let cuantas = palabras.len().max(1);
-            if cuantas > mas {
-                mas = cuantas;
-                mejor = (inicio, ultima);
+            if hasta == i {
+                // Una palabra más larga que el extracto también cuenta: se muestra su principio.
+                if mejor.0 == 0 {
+                    mejor = (1, i, i + 1);
+                }
+                hasta += 1;
+                continue;
             }
+            if distintas > mejor.0 {
+                mejor = (distintas, i, hasta);
+            }
+            veces[palabras[i]] -= 1;
+            distintas -= usize::from(veces[palabras[i]] == 0);
         }
-        mejor
+        let (_, desde, hasta) = mejor;
+        // Termina donde aparece la última palabra nueva.
+        let mut vistas = HashSet::new();
+        let ultima = (desde..hasta)
+            .filter(|&i| vistas.insert(palabras[i]))
+            .map(|i| self.marcas[i].1)
+            .max();
+        ultima.map_or((0, 0), |ultima| (self.marcas[desde].0, ultima))
     }
 }
 

@@ -9,6 +9,7 @@ pub mod error;
 pub mod fragmentar;
 pub mod nombres;
 pub mod originales;
+pub mod paso;
 pub mod preparar;
 pub mod servidor;
 pub mod sesion;

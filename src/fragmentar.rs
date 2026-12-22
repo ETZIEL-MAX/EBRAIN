@@ -2,8 +2,9 @@
 
 use serde_json::{Value, json};
 
-/// 800 tokens, a 3 caracteres por token.
-pub const CARACTERES_MAXIMOS: usize = 2400;
+/// Al abrir un fragmento, la respuesta tiene hasta 800 tokens, de 3 caracteres. Lo que sobra es
+/// para el título, los demás datos y lo que JSON escribe con dos caracteres.
+pub const CARACTERES_MAXIMOS: usize = 2000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Fragmento {
@@ -143,7 +144,7 @@ mod tests {
             assert_eq!(textos(&format!("{uno}{dos}")), [uno, dos], "{fin:?}");
         }
         // El punto de una cifra no termina la oración.
-        let uno = format!("{} ", "a".repeat(2000));
+        let uno = format!("{} ", "a".repeat(1600));
         let dos = format!("cuesta 1.500 {}", "b".repeat(800));
         let partes = textos(&format!("{uno}{dos}"));
         assert!(partes.iter().all(|p| !p.ends_with("1.")), "{partes:?}");
@@ -173,7 +174,7 @@ mod tests {
 
     #[test]
     fn la_ubicacion_es_el_renglon() {
-        let texto = format!("{}\n\n{}\n\nfin", "a\n".repeat(900), "b".repeat(2399));
+        let texto = format!("{}\n\n{}\n\nfin", "a\n".repeat(900), "b".repeat(1999));
         let renglones: Vec<Value> = fragmentar(&texto)
             .into_iter()
             .map(|f| f.ubicacion)

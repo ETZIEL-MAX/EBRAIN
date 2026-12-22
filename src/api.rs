@@ -10,6 +10,8 @@ use axum::extract::{
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -21,13 +23,20 @@ use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
+use crate::paso::a_paso;
 use crate::sesion::{self, ErrorSesion, Sesion};
 
 /// De sobra para la lista más larga de áreas.
 const JSON_MAXIMO: usize = 16 * 1024;
 
 pub fn rutas(contexto: Contexto) -> Router {
+    // Lo que tardan no debe decir si existe algo ajeno.
+    let lecturas = Router::new()
+        .route("/api/buscar", get(buscar))
+        .route("/api/fragmentos/{id}", get(abrir_fragmento))
+        .route_layer(middleware::from_fn_with_state(contexto.clone(), en_pasos));
     Router::new()
+        .merge(lecturas)
         .route("/salud", get(salud))
         .route(
             "/api/documentos",
@@ -43,10 +52,12 @@ pub fn rutas(contexto: Contexto) -> Router {
         )
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
-        .route("/api/buscar", get(buscar))
-        .route("/api/fragmentos/{id}", get(abrir_fragmento))
         .fallback(async || ErrorApi::NoEncontrado)
         .with_state(contexto)
+}
+
+async fn en_pasos(State(contexto): State<Contexto>, peticion: Request, sigue: Next) -> Response {
+    a_paso(contexto.paso, sigue.run(peticion)).await
 }
 
 async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
@@ -78,7 +89,7 @@ async fn subir(
     }
     let Query(datos) = datos.map_err(|_| ErrorApi::MalEscrita)?;
     let turno = contexto
-        .turnos
+        .subidas
         .tomar(sesion.sujeto)
         .ok_or(ErrorApi::MuchasSubidas)?;
     let bytes = a_tiempo(contexto.espera_cuerpo, Bytes::from_request(peticion, &()))

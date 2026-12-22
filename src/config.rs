@@ -67,6 +67,9 @@ pub struct Config {
     pub espera_cabeceras: Duration,
     /// Lo que se espera a que llegue el cuerpo.
     pub espera_cuerpo: Duration,
+    /// Las lecturas responden en múltiplos de este tiempo. Con cero, lo que tardan podría
+    /// revelar lo que no se puede ver: solo para pruebas.
+    pub paso: Duration,
     pub conexiones_por_reserva: u32,
     claves: HashMap<Usuario, String>,
 }
@@ -98,6 +101,9 @@ impl Config {
             )?,
             espera_cabeceras: Duration::from_secs(10),
             espera_cuerpo: Duration::from_mins(1),
+            paso: Duration::from_millis(
+                interpretar::<u16>("CEREBRO_PASO_MS", &texto("CEREBRO_PASO_MS", "100"))?.into(),
+            ),
             conexiones_por_reserva: 5,
             claves: Usuario::TODOS
                 .into_iter()
@@ -168,6 +174,7 @@ mod tests {
         assert_eq!(config.datos, PathBuf::from("datos"));
         assert_eq!(config.zona_horaria, "America/Mexico_City");
         assert_eq!(config.conexiones_maximas.get(), 256);
+        assert_eq!(config.paso, Duration::from_millis(100));
     }
 
     #[test]

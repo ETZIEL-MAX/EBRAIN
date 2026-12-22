@@ -10,6 +10,10 @@ use uuid::Uuid;
 use crate::config::{Config, Usuario};
 use crate::sesion::{ErrorSesion, Sesion};
 
+/// Lo que puede durar una consulta de lectura. La corta PostgreSQL: así queda libre la conexión
+/// aunque quien preguntó ya se haya ido.
+const LECTURA_MAXIMA: &str = "3s";
+
 /// Una reserva por usuario limitado. Aquí nunca entran el administrador ni el gestor.
 #[derive(Clone)]
 pub struct Bases {
@@ -77,6 +81,10 @@ impl Bases {
     pub async fn leer_como(&self, sujeto: Uuid) -> sqlx::Result<Transaction<'static, Postgres>> {
         let mut tx = self.lector.begin_with("BEGIN READ ONLY").await?;
         fijar_sujeto(&mut tx, sujeto).await?;
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(LECTURA_MAXIMA)
+            .execute(&mut *tx)
+            .await?;
         Ok(tx)
     }
 

@@ -7,17 +7,20 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
 use cerebro::administracion::Administracion;
 use cerebro::api;
 use cerebro::busqueda::{ErrorBusqueda, Ficha, abrir_fragmento, buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::documentos::{a_papelera, subir_texto};
+use cerebro::fragmentar::CARACTERES_MAXIMOS;
 use cerebro::sesion::ErrorSesion;
 use comun::{BasePrueba, Empresa, base_de_prueba, dar_tokens, sesion};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use tokio::time::timeout;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -355,7 +358,7 @@ async fn las_funciones_solas_no_devuelven_nada_ajeno() {
     let e = empresa(&b).await;
     let c = b.contexto();
     nota(&c, e.luis_ventas, "Borrador", "norte").await;
-    let consulta = "norte OR factura OR sueldos OR plan";
+    let consulta = "norte\n\nfactura\n\nsueldos\n\nplan";
     let candidatos = "SELECT id FROM buscar_candidatos($1, 1000)";
 
     for (sujeto, visibles) in [
@@ -426,59 +429,111 @@ async fn si_las_funciones_fallaran_rls_oculta_lo_ajeno() {
     }
 }
 
-/// Si lo ajeno costara más, el tiempo diría que existe.
+/// Lo que hizo la base en cada índice y en cada tabla: recorridos, filas y bloques leídos.
+type Trabajo = BTreeMap<String, (i64, i64, i64)>;
+
+/// PostgreSQL guarda aparte lo contado hasta que la conexión lo entrega.
+async fn entregar_cuentas(c: &Contexto) {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&c.bases.lector)
+        .await
+        .unwrap();
+}
+
+/// Busca con una sola conexión y cuenta el trabajo.
+async fn trabajo(admin: &mut PgConnection, c: &Contexto, sujeto: Uuid, consulta: &str) -> Trabajo {
+    entregar_cuentas(c).await;
+    sqlx::query("SELECT pg_stat_reset()")
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    assert_eq!(encontrar(c, sujeto, consulta).await, [], "{consulta}");
+    entregar_cuentas(c).await;
+    let filas: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT * FROM (
+             SELECT i.indexrelname::text, i.idx_scan AS recorridos,
+                    -- La coincidencia ajena está en la lista de su palabra: es lo único distinto.
+                    CASE WHEN i.indexrelname = 'fragmentos_tsv_idx' THEN 0 ELSE i.idx_tup_read END,
+                    b.idx_blks_read + b.idx_blks_hit AS bloques
+             FROM pg_stat_user_indexes i JOIN pg_statio_user_indexes b USING (indexrelid)
+             UNION ALL
+             SELECT t.relname::text, t.seq_scan, t.seq_tup_read + coalesce(t.idx_tup_fetch, 0),
+                    b.heap_blks_read + b.heap_blks_hit
+             FROM pg_stat_user_tables t JOIN pg_statio_user_tables b USING (relid)
+         ) cuentas WHERE recorridos > 0 OR bloques > 0",
+    )
+    .fetch_all(&mut *admin)
+    .await
+    .unwrap();
+    filas
+        .into_iter()
+        .map(|(nombre, recorridos, filas, bloques)| (nombre, (recorridos, filas, bloques)))
+        .collect()
+}
+
+/// Si una sola coincidencia ajena cambiara el trabajo, el tiempo diría que existe.
 #[tokio::test]
-async fn las_coincidencias_ajenas_no_dan_mas_trabajo() {
+async fn una_coincidencia_ajena_no_cambia_el_trabajo() {
+    // PostgreSQL elige cómo buscar según el tamaño y las estadísticas. Con menos no cruza los
+    // índices: lee la fila ajena, y lo tapan los pasos de tiempo.
+    for (notas, ordenes) in [
+        (100, "VACUUM"),
+        (100, "VACUUM ANALYZE"),
+        (1500, "VACUUM ANALYZE"),
+    ] {
+        comparar_trabajo(notas, ordenes).await;
+    }
+}
+
+async fn comparar_trabajo(notas: i32, ordenes: &'static str) {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
-    sembrar(&b, e.compras, 300, "Ajena ", "un zafiro").await;
-    sembrar(&b, e.ventas, 300, "Propia ", "un rubí").await;
-    sqlx::query("ANALYZE")
+    let normal = b.contexto();
+    sembrar(&b, e.ventas, notas, "Propia ", "un rubí").await;
+    sembrar(&b, e.compras, notas, "Ajena ", "otro texto").await;
+    nota(&normal, e.beto_compras, "Secreto", SECRETO).await;
+    let borrada = nota(&normal, e.ana_ventas, "Borrada", "papelero").await;
+    a_papelera(&normal, &sesion(e.ana_ventas), borrada)
+        .await
+        .unwrap();
+    let vieja = nota(&normal, e.ana_ventas, "Vieja", "anticuado").await;
+    sqlx::query("UPDATE versiones SET vigente = false WHERE documento_id = $1")
+        .bind(vieja)
         .execute(&b.propietario)
         .await
         .unwrap();
-    let mut trabajos = Vec::new();
-
-    for consulta in ["zafiro", "inexistente"] {
-        // Solo un administrador puede activar la cuenta de llamadas.
-        let mut conexion = b.administrador().await;
-        sqlx::raw_sql("SET track_functions = 'all'; SET ROLE cerebro_lector; BEGIN;")
-            .execute(&mut conexion)
-            .await
-            .unwrap();
-        sqlx::query("SELECT set_config('cerebro.sujeto', $1, true)")
-            .bind(e.luis_ventas.to_string())
-            .execute(&mut conexion)
-            .await
-            .unwrap();
-        let encontrados: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM buscar_candidatos($1, 10)")
-            .bind(consulta)
-            .fetch_all(&mut conexion)
-            .await
-            .unwrap();
-        assert!(encontrados.is_empty());
-        let llamadas: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT funcname::text, calls FROM pg_stat_xact_user_functions ORDER BY funcname",
-        )
-        .fetch_all(&mut conexion)
-        .await
-        .unwrap();
-        assert!(llamadas.contains(&("docs_visibles".to_owned(), 1)));
-        // Filas de fragmentos leídas, con o sin índice.
-        let leidas: i64 = sqlx::query_scalar(
-            "SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables
-             WHERE relname = 'fragmentos'",
-        )
-        .fetch_one(&mut conexion)
-        .await
-        .unwrap();
-        trabajos.push((llamadas, leidas));
+    sqlx::query(ordenes).execute(&b.propietario).await.unwrap();
+    let mut admin = b.administrador().await;
+    let mut config = b.config.clone();
+    config.conexiones_por_reserva = 1;
+    let c = Contexto::nuevo(Bases::conectar(&config).await.unwrap(), &config);
+    // Las primeras veces, PostgreSQL además prepara los planes.
+    for _ in 0..10 {
+        encontrar(&c, e.luis_ventas, "inexistente").await;
     }
 
-    assert_eq!(trabajos[0], trabajos[1]);
-    // Ni siquiera se leen: como mucho, las propias.
-    let propias = 302;
-    assert!(trabajos[0].1 <= propias, "se leyeron {}", trabajos[0].1);
+    for (existe, no_existe) in [
+        ("quiroz", "quirozz"),
+        ("mariana quiroz", "mariana quirozz"),
+        ("mariana quiroz 48250", "mariana quiroz 48251"),
+        ("\"sueldo de mariana\"", "\"mariana de sueldo\""),
+        ("\"sueldo de mariana\"", "\"sueldo de marianna\""),
+        ("papelero", "papelerox"),
+        ("anticuado", "anticuadox"),
+    ] {
+        for relleno in ["", " OR xq1 OR xq2 OR xq3 OR xq4"] {
+            let con = trabajo(&mut admin, &c, e.luis_ventas, &format!("{existe}{relleno}")).await;
+            let sin = trabajo(
+                &mut admin,
+                &c,
+                e.luis_ventas,
+                &format!("{no_existe}{relleno}"),
+            )
+            .await;
+            assert_eq!(con, sin, "{existe}{relleno}, {notas} notas, {ordenes}");
+            assert!(con["fragmentos_tsv_idx"].0 > 0, "no usó el índice: {con:?}");
+        }
+    }
 }
 
 /// RLS calcula lo visible solo si encuentra la fila: el tiempo diría que lo ajeno existe.
@@ -634,14 +689,16 @@ async fn fragmento_maximo_800_tokens() {
     let c = b.contexto();
     let ana = Cliente::nuevo(&b, e.ana_ventas).await;
     let corto = "Uno.\n\n«Dos» \"tres\" ñandú 🙂";
+    assert_eq!(CARACTERES_MAXIMOS, 2000);
 
     for (texto, se_corta) in [
         (corto.to_owned(), false),
         ("ñ".repeat(1500), false),
-        ("palabra ñandú ".repeat(170), true),
-        ("ñ".repeat(2400), true),
-        ("\"\\\n".repeat(799) + "fin", true),
-        ("o\u{301}".repeat(1200), true),
+        // Lo más que mide un fragmento, con los saltos de renglón de un texto normal.
+        (format!("{}.\n", "ñ".repeat(48)).repeat(40), false),
+        ("ñ".repeat(2000), false),
+        ("\"\\\n".repeat(666) + "\"\"", true),
+        ("o\u{301}\"".repeat(666), true),
         ("\u{1}".repeat(2000), true),
     ] {
         let documento = nota(&c, e.ana_ventas, &"T".repeat(200), &texto).await;
@@ -719,6 +776,150 @@ async fn consulta_vacia_o_con_simbolos_no_falla() {
     }
 }
 
+/// PostgreSQL no admite más de 32 exclusiones seguidas.
+#[tokio::test]
+async fn los_guiones_repetidos_separan_palabras() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    nota(&c, e.ana_ventas, "Con", "factura del norte").await;
+    nota(&c, e.ana_ventas, "Sin", "factura").await;
+
+    for guion in [
+        "-", "- ", "\u{ad}", "–", "—", "―", "−", "‐", "‑", "﹣", "－",
+    ] {
+        for veces in [32, 33, 200] {
+            let guiones = guion.repeat(veces);
+            assert_eq!(encontrar(&c, e.ana_ventas, &guiones).await, []);
+            // Pegados o no a las palabras.
+            for espacio in ["", " "] {
+                let consulta = format!("factura{espacio}{guiones}{espacio}. norte");
+                let encontrados = titulos(&c, e.ana_ventas, &consulta).await;
+                assert_eq!(encontrados, ["Con"], "{consulta}");
+            }
+        }
+    }
+    let quinientos = "-".repeat(500);
+    assert_eq!(encontrar(&c, e.ana_ventas, &quinientos).await, []);
+    // Uno solo antes de una palabra la excluye; dentro, la deja unida.
+    assert_eq!(titulos(&c, e.ana_ventas, "factura -norte").await, ["Sin"]);
+    nota(&c, e.ana_ventas, "Clave", "va el ZX-81-b").await;
+    assert_eq!(titulos(&c, e.ana_ventas, "zx-81-b").await, ["Clave"]);
+}
+
+#[tokio::test]
+async fn excluir_vale_con_y_sin_acentos() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    nota(&c, e.ana_ventas, "Sola", "factura").await;
+    nota(&c, e.ana_ventas, "Con", "factura con antigüedad laboral").await;
+    nota(&c, e.ana_ventas, "Sin", "factura con antiguedad laboral").await;
+
+    for excluida in [
+        "-antigüedad",
+        "-antiguedad",
+        "-\"antigüedad laboral\"",
+        "-\"antiguedad laboral\"",
+    ] {
+        let consulta = format!("factura {excluida}");
+        assert_eq!(titulos(&c, e.ana_ventas, &consulta).await, ["Sola"]);
+    }
+}
+
+#[tokio::test]
+async fn hasta_16_palabras_distintas() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    nota(&c, e.ana_ventas, "Nota", "zafiro").await;
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let palabras = |cuantas: usize, union: &str| {
+        let otras: Vec<String> = (1..cuantas).map(|i| format!("x{i}")).collect();
+        format!("zafiro{union}{}", otras.join(union))
+    };
+
+    // Repetir no cuenta, tampoco con mayúsculas.
+    for consulta in [
+        palabras(16, " OR "),
+        "zafiro ".repeat(60),
+        "zafiro ZAFIRO OR Zafiro ".repeat(20),
+    ] {
+        assert_eq!(titulos(&c, e.ana_ventas, &consulta).await, ["Nota"]);
+    }
+    for consulta in [
+        palabras(17, " OR "),
+        palabras(17, " "),
+        // Sin espacios también son varias.
+        palabras(17, ","),
+        format!("\"{}\"", palabras(17, " ")),
+    ] {
+        let consulta = consulta.replace(' ', "+").replace('"', "%22");
+        assert_eq!(
+            ana.get(&format!("/api/buscar?q={consulta}")).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"error":"Busca como máximo 16 palabras distintas."}"#.to_owned()
+            )
+        );
+    }
+}
+
+/// Con cada alternativa de varias palabras, señalarlas podía costar el doble.
+#[tokio::test]
+async fn muchas_alternativas_no_agotan_la_base() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let palabras = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"];
+    nota(&c, e.ana_ventas, "Nota", &palabras.join(" ")).await;
+    let mut alternativas = Vec::new();
+    for (i, una) in palabras.iter().enumerate() {
+        alternativas.extend(palabras[i + 1..].iter().map(|otra| format!("{una} {otra}")));
+    }
+
+    let fichas = encontrar(&c, e.ana_ventas, &alternativas.join(" OR ")).await;
+
+    assert_eq!(fichas.len(), 1);
+}
+
+#[tokio::test]
+async fn si_la_base_no_termina_se_dice_que_hacer() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let reemplazar = async |cuerpo: &str| {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION buscar_candidatos(consulta text, n integer)
+                 RETURNS TABLE (id uuid, rango real)
+                 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+                 AS $$ BEGIN {cuerpo}; END $$"
+        )))
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    };
+
+    reemplazar("PERFORM pg_sleep(30)").await;
+    let inicio = Instant::now();
+    let respuesta = ana.get("/api/buscar?q=norte").await;
+    let tardo = inicio.elapsed();
+    assert_eq!(
+        respuesta,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"La búsqueda tardó demasiado. Usa palabras más específicas."}"#.to_owned()
+        )
+    );
+    assert!(tardo >= Duration::from_secs(3), "{tardo:?}");
+    assert!(tardo < Duration::from_secs(10), "{tardo:?}");
+
+    // PostgreSQL dice así que una consulta es demasiado enredada.
+    reemplazar("RAISE 'too complex' USING ERRCODE = '54000'").await;
+    let respuesta = ana.get("/api/buscar?q=norte").await;
+    assert_eq!(respuesta, (StatusCode::OK, "[]".to_owned()));
+}
+
 #[tokio::test]
 async fn la_consulta_tiene_hasta_500_caracteres() {
     let b = base_de_prueba().await;
@@ -754,15 +955,19 @@ impl Cliente {
         }
     }
 
-    async fn get(&self, ruta: &str) -> (StatusCode, String) {
+    async fn peticion(&self, ruta: &str) -> Response {
         let peticion = Request::get(ruta)
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .body(Body::empty())
             .unwrap();
-        let respuesta = api::rutas(self.contexto.clone())
+        api::rutas(self.contexto.clone())
             .oneshot(peticion)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn get(&self, ruta: &str) -> (StatusCode, String) {
+        let respuesta = self.peticion(ruta).await;
         let codigo = respuesta.status();
         let cuerpo = to_bytes(respuesta.into_body(), 64 * 1024).await.unwrap();
         (codigo, String::from_utf8(cuerpo.to_vec()).unwrap())
@@ -860,11 +1065,109 @@ async fn ajeno_igual_a_inexistente() {
     );
 }
 
+/// Lo que tarda una respuesta no debe decir si hay algo ajeno.
+#[tokio::test]
+async fn las_lecturas_responden_en_pasos_de_tiempo() {
+    const PASO: Duration = Duration::from_secs(2);
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.paso = PASO;
+    b.config.conexiones_por_reserva = 1;
+    b.bases = Bases::conectar(&b.config).await.unwrap();
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let abrir = |id: Uuid| format!("/api/fragmentos/{id}");
+
+    for (ruta, codigo) in [
+        ("/api/buscar?q=norte".to_owned(), StatusCode::OK),
+        ("/api/buscar?q=acero".to_owned(), StatusCode::OK),
+        ("/api/buscar?q=".to_owned(), StatusCode::OK),
+        (abrir(e.cotizacion.fragmento), StatusCode::OK),
+        (abrir(e.factura.fragmento), StatusCode::NOT_FOUND),
+        (abrir(Uuid::new_v4()), StatusCode::NOT_FOUND),
+        (abrir(Uuid::nil()) + "x", StatusCode::NOT_FOUND),
+    ] {
+        let inicio = Instant::now();
+        let respuesta = async { (ana.get(&ruta).await.0, inicio.elapsed()) };
+        // Mientras espera ya soltó la única conexión y su turno.
+        let mientras = async {
+            tokio::time::sleep(PASO / 2).await;
+            let _uno = ana.contexto.busquedas.tomar(e.ana_ventas).unwrap();
+            let _dos = ana.contexto.busquedas.tomar(e.ana_ventas).unwrap();
+            drop(b.bases.leer_como(e.ana_ventas).await.unwrap());
+            inicio.elapsed()
+        };
+        let ((obtenido, tardo), libre) = tokio::join!(respuesta, mientras);
+
+        assert_eq!(obtenido, codigo, "{ruta}");
+        assert!(tardo >= PASO && tardo < PASO * 2, "{ruta}: {tardo:?}");
+        assert!(libre < PASO, "{ruta}: la conexión seguía ocupada");
+    }
+}
+
+/// Con las búsquedas detenidas en la base.
+#[tokio::test]
+async fn hay_un_maximo_de_busquedas_a_la_vez() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    // Las del servidor de verdad.
+    b.config.conexiones_por_reserva = 5;
+    b.bases = Bases::conectar(&b.config).await.unwrap();
+    let c = b.contexto();
+    let mut clientes = Vec::new();
+    for sujeto in [e.ana_ventas, e.beto_compras, e.luis_ventas] {
+        let mut cliente = Cliente::nuevo(&b, sujeto).await;
+        cliente.contexto = c.clone();
+        clientes.push(cliente);
+    }
+    let [ana, beto, luis] = &clientes[..] else {
+        unreachable!()
+    };
+    let ruta = "/api/buscar?q=norte";
+    let lleno = (
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"Hay demasiadas búsquedas a la vez. Intenta de nuevo en un segundo."}"#
+            .to_owned(),
+    );
+    let mut otra = b.administrador().await;
+    let mut candado = otra.begin().await.unwrap();
+    sqlx::query("LOCK TABLE fragmentos IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *candado)
+        .await
+        .unwrap();
+
+    // Ana se va sin esperar: sus dos búsquedas siguen en la base y ocupan sus turnos.
+    let un_momento = Duration::from_millis(400);
+    let dos = async { tokio::join!(ana.get(ruta), ana.get(ruta)) };
+    assert!(timeout(un_momento, dos).await.is_err(), "no esperaron");
+    assert_eq!(ana.get(ruta).await, lleno);
+    // Tres en total.
+    let una = beto.get(ruta);
+    assert!(timeout(un_momento, una).await.is_err(), "no esperó");
+    let peticion = luis.peticion(ruta).await;
+    assert_eq!(peticion.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(luis.get(ruta).await, lleno);
+    // Todavía hay conexiones para validar tokens.
+    let vacia = timeout(un_momento, luis.get("/api/buscar?q=")).await;
+    assert_eq!(vacia.expect("no hubo conexión").0, StatusCode::OK);
+
+    candado.rollback().await.unwrap();
+    let limite = Instant::now() + Duration::from_secs(20);
+    while ana.get(ruta).await.0 != StatusCode::OK {
+        assert!(Instant::now() < limite, "los turnos no quedaron libres");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 // Rapidez
 
 const FRAGMENTOS: i32 = 500_000;
 const POR_DOCUMENTO: i32 = 10;
-const LIMITE: Duration = Duration::from_millis(300);
+/// Con una palabra y con varias.
+const LIMITE_UNA: Duration = Duration::from_millis(300);
+const LIMITE_VARIAS: Duration = Duration::from_millis(500);
+const VECES: usize = 21;
+/// Un solo fragmento ajeno trae esto.
+const SECRETO: &str = "Reservado: el sueldo de Mariana Quiroz es 48250 pesos";
 
 /// Medio millón de fragmentos de 40 palabras. «factura» está en la mitad y «zafiro» en uno de
 /// cada 5,000. Uno de cada diez documentos es de ventas y los demás, de compras.
@@ -892,6 +1195,11 @@ async fn sembrar_medio_millon(b: &BasePrueba, e: &Empresa) {
     .unwrap();
     // Los fragmentos son casi todo el trabajo: se reparten entre tres conexiones.
     join_all((0..3).map(|parte| sembrar_parte(b, e, parte))).await;
+    sqlx::query("UPDATE fragmentos SET texto = $1 WHERE id = md5('f1-1')::uuid")
+        .bind(SECRETO)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "SET maintenance_work_mem = '512MB';
          CREATE INDEX fragmentos_tsv_idx ON fragmentos USING gin (tsv);",
@@ -959,21 +1267,31 @@ async fn sembrar_parte(b: &BasePrueba, e: &Empresa, parte: i32) {
     .unwrap();
 }
 
-/// La mediana de cinco búsquedas.
-async fn mediana(c: &Contexto, sujeto: Uuid, consulta: &str) -> Duration {
-    let mut tiempos = Vec::new();
-    for _ in 0..5 {
-        let inicio = Instant::now();
-        let fichas = encontrar(c, sujeto, consulta).await;
-        tiempos.push(inicio.elapsed());
-        assert_eq!(fichas.len(), FICHAS, "{consulta}");
+/// Lo que tarda cada consulta, por mediana. Las alterna para que un momento lento de la máquina
+/// les toque a todas.
+async fn medianas<const N: usize>(
+    c: &Contexto,
+    sujeto: Uuid,
+    consultas: [&str; N],
+    fichas: usize,
+) -> [Duration; N] {
+    let mut tiempos = [(); N].map(|()| Vec::new());
+    for _ in 0..VECES {
+        for (consulta, suyos) in consultas.iter().zip(&mut tiempos) {
+            let inicio = Instant::now();
+            let encontradas = encontrar(c, sujeto, consulta).await;
+            suyos.push(inicio.elapsed());
+            assert_eq!(encontradas.len(), fichas, "{consulta}");
+        }
     }
-    tiempos.sort();
-    tiempos[2]
+    tiempos.map(|mut suyos| {
+        suyos.sort();
+        suyos[VECES / 2]
+    })
 }
 
-/// Con `--release -- --ignored --nocapture` muestra los tiempos. El límite es para quien ve
-/// una parte; el dueño, que lo ve todo, solo se mide.
+/// Con `--release -- --ignored --nocapture` muestra los tiempos. Los límites son para quien ve
+/// una parte; al dueño, que lo ve todo, solo lo detiene el de la base.
 #[tokio::test]
 #[ignore = "tarda minutos y ocupa unos 2 GB mientras corre"]
 async fn medio_millon_en_menos_de_300_ms() {
@@ -991,17 +1309,52 @@ async fn medio_millon_en_menos_de_300_ms() {
     drop(tx);
     assert_eq!(visibles, i64::from(FRAGMENTOS / 10) + 2);
 
-    let mut tiempos = Vec::new();
-    for (quien, sujeto) in [("ve 10 %", e.luis_ventas), ("dueño", e.dueno)] {
-        for consulta in ["zafiro", "factura", "fácturas recibo OR factura"] {
-            let tiempo = mediana(&c, sujeto, consulta).await;
-            println!("{quien}, «{consulta}»: {tiempo:.0?}");
-            tiempos.push((quien, consulta, tiempo));
+    let consultas = ["zafiro", "factura", "fácturas recibo OR factura"];
+    let mut lentas = Vec::new();
+    let tiempos = medianas(&c, e.luis_ventas, consultas, FICHAS).await;
+    for (consulta, tiempo) in consultas.into_iter().zip(tiempos) {
+        println!("ve 10 %, «{consulta}»: {} ms", tiempo.as_millis());
+        let limite = if consulta.contains(' ') {
+            LIMITE_VARIAS
+        } else {
+            LIMITE_UNA
+        };
+        if tiempo >= limite {
+            lentas.push((consulta, tiempo));
         }
     }
-
-    for (quien, consulta, tiempo) in tiempos {
-        let medido = quien == "dueño" || consulta.contains(' ');
-        assert!(medido || tiempo < LIMITE, "«{consulta}» tardó {tiempo:?}");
+    for consulta in consultas {
+        let mut tomas = Vec::new();
+        for _ in 0..5 {
+            let inicio = Instant::now();
+            match buscar(&c, &sesion(e.dueno), consulta).await {
+                Ok(fichas) => assert_eq!(fichas.len(), FICHAS),
+                Err(ErrorBusqueda::Tardanza) => println!("la base cortó la siguiente"),
+                Err(error) => panic!("{error:?}"),
+            }
+            tomas.push(inicio.elapsed().as_millis());
+        }
+        println!("dueño, «{consulta}»: {tomas:?} ms");
     }
+
+    // Lo que tarda no debe decir si existe algo ajeno.
+    let mut distintas = Vec::new();
+    for (existe, no_existe) in [
+        ("quiroz", "quirozz"),
+        ("mariana quiroz 48250", "mariana quiroz 48251"),
+        ("\"sueldo de mariana\"", "\"mariana de sueldo\""),
+        ("\"sueldo de mariana\"", "\"sueldo de marianna\""),
+    ] {
+        for relleno in ["", " OR xq1 OR xq2 OR xq3 OR xq4"] {
+            let consultas = [existe, no_existe].map(|consulta| format!("{consulta}{relleno}"));
+            let [con, sin] =
+                medianas(&c, e.luis_ventas, consultas.each_ref().map(|c| &**c), 0).await;
+            println!("ajena, «{existe}{relleno}»: {con:.1?}; sin ella: {sin:.1?}");
+            if con.abs_diff(sin) > sin / 4 {
+                distintas.push((existe, relleno, con, sin));
+            }
+        }
+    }
+    assert!(lentas.is_empty(), "{lentas:?}");
+    assert!(distintas.is_empty(), "{distintas:?}");
 }

@@ -5,6 +5,66 @@ CREATE TEXT SEARCH CONFIGURATION espanol_sin_acentos (COPY = pg_catalog.spanish)
 ALTER TEXT SEARCH CONFIGURATION espanol_sin_acentos
     ALTER MAPPING FOR word, hword, hword_part WITH unaccent, spanish_stem;
 
+-- Lo que hay que buscar. Recibe un término por renglón, como lo escribe el programa: varias
+-- palabras juntas son una frase, «-» al principio excluye y un renglón vacío separa
+-- alternativas. Cada término vale con acentos o sin ellos, también para excluir.
+--
+-- `con` y `sin` son lo mismo leído solo de una forma: con ellas se calcula la relevancia.
+-- `marcas` son los términos sueltos, para señalarlos en el texto: con alternativas de varias
+-- palabras, el trabajo de `ts_headline` se duplica con cada una hasta agotar la memoria.
+CREATE FUNCTION interpretar_consulta(
+    consulta text, OUT cualquiera tsquery, OUT con tsquery, OUT sin tsquery, OUT marcas tsquery
+)
+    LANGUAGE plpgsql STABLE SET search_path = public, pg_temp
+    -- PostgreSQL avisa cada vez que una consulta queda vacía. Aquí es normal.
+    SET client_min_messages = warning
+    AS $$
+    DECLARE
+        termino text;
+        t_con tsquery;
+        t_sin tsquery;
+        ambas tsquery;
+        -- La alternativa que se está leyendo.
+        a_cualquiera tsquery := '';
+        a_con tsquery := '';
+        a_sin tsquery := '';
+        excluidas tsquery := '';
+    BEGIN
+        cualquiera := '';
+        con := '';
+        sin := '';
+        marcas := '';
+        FOREACH termino IN ARRAY string_to_array(consulta || E'\n', E'\n') LOOP
+            IF termino = '' THEN
+                -- Con solo exclusiones habría que recorrerlo todo: no cuenta.
+                IF numnode(a_cualquiera) > 0 THEN
+                    cualquiera := cualquiera || (a_cualquiera && excluidas);
+                    con := con || a_con;
+                    sin := sin || a_sin;
+                END IF;
+                a_cualquiera := '';
+                a_con := '';
+                a_sin := '';
+                excluidas := '';
+                CONTINUE;
+            END IF;
+            t_con := phraseto_tsquery('spanish', ltrim(termino, '-'));
+            -- Una palabra vacía lo es como se escribió: «más» lo es y «té» no.
+            CONTINUE WHEN numnode(t_con) = 0;
+            t_sin := phraseto_tsquery('spanish', sin_acentos(ltrim(termino, '-')));
+            ambas := CASE WHEN t_con = t_sin THEN t_con ELSE t_con || t_sin END;
+            IF starts_with(termino, '-') THEN
+                excluidas := excluidas && !!ambas;
+            ELSE
+                marcas := marcas || ambas;
+                a_cualquiera := a_cualquiera && ambas;
+                a_con := a_con && t_con;
+                a_sin := a_sin && t_sin;
+            END IF;
+        END LOOP;
+    END
+    $$;
+
 -- Los fragmentos que mejor responden, como mucho tres por documento, y su relevancia.
 --
 -- RLS no deja usar el índice de `tsv`, porque `@@` podría revelar lo que compara. Aquí no se
@@ -12,50 +72,57 @@ ALTER TEXT SEARCH CONFIGURATION espanol_sin_acentos
 -- publicado y vigente, también para el dueño. Quien llama une el resultado a `fragmentos`,
 -- donde RLS vuelve a comprobar.
 --
--- La lista va como arreglo para que PostgreSQL la cruce con el índice de `tsv` antes de leer
--- ninguna fila: así, las coincidencias ajenas casi no cuestan y el tiempo no las revela. Para
--- que elija ese camino, leer una fila cuenta como muy caro (`cpu_tuple_cost`), y cada llamada
--- tiene su propio plan, porque el genérico no sabe cuántas versiones trae la lista.
+-- El tiempo no debe decir si una palabra está en algo ajeno. PostgreSQL cruza siempre el
+-- índice de `tsv` con el de versiones y solo lee las filas que están en los dos:
+--   - El plan es el genérico, igual para cualquier consulta, y leer una fila cuenta como
+--     carísimo (`cpu_tuple_cost`) para que el cruce convenga siempre.
+--   - Si un índice no encuentra nada, PostgreSQL se salta el otro. Por eso se busca también
+--     `testigo`, un fragmento que quien pregunta sí ve: así ninguno queda vacío. Si coincide
+--     de verdad se revisa después, en otro paso, para que no cambie lo que se busca.
+-- Quedan diferencias pequeñas: la lista de cada palabra en el índice, más larga si es muy común
+-- en toda la empresa, y con menos de unos 200 fragmentos no hay cruce y se leen también las
+-- filas ajenas. El programa responde en pasos de tiempo fijos para taparlas.
 CREATE FUNCTION buscar_candidatos(consulta text, n integer)
     RETURNS TABLE (id uuid, rango real)
     LANGUAGE plpgsql STABLE SECURITY DEFINER ROWS 10
     SET search_path = public, pg_temp
-    SET plan_cache_mode = force_custom_plan
-    SET cpu_tuple_cost = 10
+    SET plan_cache_mode = force_generic_plan
+    SET cpu_tuple_cost = 1000
+    SET enable_seqscan = off
     SET max_parallel_workers_per_gather = 0
     SET jit = off
     SET work_mem = '32MB'
     AS $$
     DECLARE
-        con tsquery := websearch_to_tsquery('spanish', consulta);
-        sin tsquery := websearch_to_tsquery('spanish', sin_acentos(consulta));
-        cualquiera tsquery := CASE WHEN con = sin THEN sin ELSE con || sin END;
+        q record := interpretar_consulta(consulta);
         dueno boolean := soy_dueno();
-        visibles uuid[];
-    BEGIN
-        -- Sin nada que buscar, o solo con palabras excluidas, habría que recorrerlo todo.
-        IF querytree(cualquiera) IN ('', 'T') THEN
-            RETURN;
-        END IF;
-        visibles := ARRAY(
+        visibles uuid[] := ARRAY(
             SELECT v.id FROM versiones v
             WHERE v.vigente AND (dueno OR v.documento_id IN (SELECT docs_visibles()))
         );
+        testigo uuid := (
+            SELECT f.id FROM fragmentos f WHERE f.version_id = ANY (visibles) LIMIT 1
+        );
+    BEGIN
+        IF numnode(q.cualquiera) = 0 OR testigo IS NULL THEN
+            RETURN;
+        END IF;
         RETURN QUERY
-            WITH encontrados AS (
+            WITH leidos AS MATERIALIZED (
                 SELECT f.id, f.documento_id,
+                       f.id <> testigo OR f.tsv @@ q.cualquiera AS coincide,
                        -- La mejor de las dos formas, para que dé igual escribir el acento.
-                       CASE WHEN con = sin THEN ts_rank_cd(f.tsv, sin)
-                            ELSE greatest(ts_rank_cd(f.tsv, con), ts_rank_cd(f.tsv, sin))
+                       CASE WHEN q.con = q.sin THEN ts_rank_cd(f.tsv, q.sin)
+                            ELSE greatest(ts_rank_cd(f.tsv, q.con), ts_rank_cd(f.tsv, q.sin))
                        END AS rango
                 FROM fragmentos f
-                WHERE f.tsv @@ cualquiera AND f.version_id = ANY (visibles)
+                WHERE (f.tsv @@ q.cualquiera OR f.id = testigo) AND f.version_id = ANY (visibles)
             ),
             por_documento AS (
-                SELECT e.*, row_number() OVER (
-                    PARTITION BY e.documento_id ORDER BY e.rango DESC, e.id
+                SELECT l.*, row_number() OVER (
+                    PARTITION BY l.documento_id ORDER BY l.rango DESC, l.id
                 ) AS lugar
-                FROM encontrados e
+                FROM leidos l WHERE l.coincide
             )
             SELECT p.id, p.rango
             FROM por_documento p JOIN documentos d ON d.id = p.documento_id
@@ -89,5 +156,6 @@ CREATE FUNCTION fragmento_para_abrir(fragmento uuid) RETURNS uuid
     END
     $$;
 
-GRANT EXECUTE ON FUNCTION buscar_candidatos(text, integer), fragmento_para_abrir(uuid)
+GRANT EXECUTE ON FUNCTION
+    sin_acentos(text), interpretar_consulta(text), buscar_candidatos(text, integer), fragmento_para_abrir(uuid)
     TO cerebro_lector;

@@ -14,9 +14,13 @@ use crate::turnos::Turnos;
 pub struct Contexto {
     pub bases: Bases,
     pub originales: Originales,
-    pub turnos: Turnos,
+    /// Uno por sujeto y dos en total: cada subida ocupa además memoria y disco.
+    pub subidas: Turnos,
+    /// Tres en total: de las conexiones de lectura siempre quedan para validar tokens.
+    pub busquedas: Turnos,
     pub zona_horaria: String,
     pub espera_cuerpo: Duration,
+    pub paso: Duration,
 }
 
 impl Contexto {
@@ -25,9 +29,11 @@ impl Contexto {
         Self {
             bases,
             originales: Originales::en(&config.datos),
-            turnos: Turnos::default(),
+            subidas: Turnos::nuevos(2, 1),
+            busquedas: Turnos::nuevos(3, 2),
             zona_horaria: config.zona_horaria.clone(),
             espera_cuerpo: config.espera_cuerpo,
+            paso: config.paso,
         }
     }
 
