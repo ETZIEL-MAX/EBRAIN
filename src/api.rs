@@ -1,12 +1,11 @@
 //! Rutas HTTP.
 
+use std::ops::Deref;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{
-    DefaultBodyLimit, FromRef, FromRequest, FromRequestParts, Path, Query, Request, State,
-};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
@@ -18,13 +17,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::busqueda::{self, Ficha, FragmentoAbierto};
+use crate::busqueda::{self, ErrorBusqueda, Ficha, FragmentoAbierto};
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
 use crate::paso::a_paso;
 use crate::sesion::{self, ErrorSesion, Sesion};
+use crate::turnos::Turno;
 
 /// De sobra para la lista más larga de áreas.
 const JSON_MAXIMO: usize = 16 * 1024;
@@ -79,7 +79,7 @@ struct DatosDeSubida {
 /// El cuerpo de la petición es el contenido del archivo, sin envoltura.
 async fn subir(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     datos: Result<Query<DatosDeSubida>, QueryRejection>,
     peticion: Request,
 ) -> Result<(StatusCode, Json<Subida>), ErrorApi> {
@@ -91,6 +91,7 @@ async fn subir(
     let turno = contexto
         .subidas
         .tomar(sesion.sujeto)
+        .await
         .ok_or(ErrorApi::MuchasSubidas)?;
     let bytes = a_tiempo(contexto.espera_cuerpo, Bytes::from_request(peticion, &()))
         .await?
@@ -147,7 +148,7 @@ async fn areas(contexto: &Contexto, peticion: Request) -> Result<Vec<Uuid>, Erro
 
 async fn confirmar(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     id: Identificador,
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
@@ -159,7 +160,7 @@ async fn confirmar(
 
 async fn cambiar_areas(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     id: Identificador,
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
@@ -171,7 +172,7 @@ async fn cambiar_areas(
 
 async fn a_papelera(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     id: Identificador,
 ) -> Result<StatusCode, ErrorApi> {
     documentos::a_papelera(&contexto, &sesion, identificador(id)?).await?;
@@ -180,7 +181,7 @@ async fn a_papelera(
 
 async fn restaurar(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     id: Identificador,
 ) -> Result<StatusCode, ErrorApi> {
     documentos::restaurar(&contexto, &sesion, identificador(id)?).await?;
@@ -196,7 +197,7 @@ struct Pregunta {
 
 async fn buscar(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     pregunta: Result<Query<Pregunta>, QueryRejection>,
 ) -> Result<Json<Vec<Ficha>>, ErrorApi> {
     let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
@@ -205,24 +206,38 @@ async fn buscar(
 
 async fn abrir_fragmento(
     State(contexto): State<Contexto>,
-    sesion: Sesion,
+    sesion: EnTurno,
     id: Identificador,
 ) -> Result<Json<FragmentoAbierto>, ErrorApi> {
-    busqueda::abrir_fragmento(&contexto, &sesion, identificador(id)?)
-        .await?
+    let id = identificador(id)?;
+    // En su propia tarea: si quien pide se va, la base sigue ocupada y el turno también.
+    tokio::spawn(async move { busqueda::abrir_fragmento(&contexto, &sesion, id).await })
+        .await
+        .map_err(|error| ErrorBusqueda::Base(sqlx::Error::Io(error.into())))??
         .map(Json)
         .ok_or(ErrorApi::NoEncontrado)
 }
 
-/// Una ruta que recibe `Sesion` exige un token vigente.
-impl<S> FromRequestParts<S> for Sesion
-where
-    Bases: FromRef<S>,
-    S: Send + Sync,
-{
+/// Una ruta que recibe esto exige un token vigente y ocupa uno de los turnos de su sujeto hasta
+/// que lo suelta. Es la única forma de obtener la sesión, así que ninguna ruta se salta el
+/// límite.
+pub struct EnTurno {
+    sesion: Sesion,
+    _turno: Turno,
+}
+
+impl Deref for EnTurno {
+    type Target = Sesion;
+
+    fn deref(&self) -> &Sesion {
+        &self.sesion
+    }
+}
+
+impl FromRequestParts<Contexto> for EnTurno {
     type Rejection = ErrorApi;
 
-    async fn from_request_parts(partes: &mut Parts, estado: &S) -> Result<Self, ErrorApi> {
+    async fn from_request_parts(partes: &mut Parts, contexto: &Contexto) -> Result<Self, ErrorApi> {
         // Con dos cabeceras, un intermediario podría haber revisado la otra.
         let mut cabeceras = partes.headers.get_all(AUTHORIZATION).iter();
         let unica = cabeceras.next().filter(|_| cabeceras.next().is_none());
@@ -231,7 +246,12 @@ where
             .filter(|(esquema, _)| esquema.eq_ignore_ascii_case("bearer"))
             .map(|(_, token)| token)
             .ok_or(ErrorSesion::Invalido)?;
-        Ok(sesion::validar(&Bases::from_ref(estado), token).await?)
+        let sesion = sesion::validar(&contexto.bases, token).await?;
+        let turno = contexto.peticiones.tomar(sesion.sujeto).await;
+        Ok(Self {
+            sesion,
+            _turno: turno.ok_or(ErrorApi::MuchasPeticiones)?,
+        })
     }
 }
 
@@ -272,7 +292,7 @@ mod tests {
         // «/privada» solo existe aquí, para probar qué pasa al pedir la sesión.
         let rutas = rutas(contexto_sin_base()).merge(
             Router::new()
-                .route("/privada", get(async |_: Sesion| ()))
+                .route("/privada", get(async |_: EnTurno| ()))
                 .with_state(contexto_sin_base()),
         );
         let peticion = Request::get(ruta).header(AUTHORIZATION, format!("Bearer {token}"));

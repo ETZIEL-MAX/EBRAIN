@@ -27,6 +27,8 @@ pub enum ErrorApi {
     SinTipoJson,
     /// El cuerpo no terminó de llegar a tiempo.
     Tardanza,
+    /// Ese sujeto ya tiene tantas peticiones como se le pueden atender.
+    MuchasPeticiones,
     /// Ya hay tantas subidas como se pueden atender.
     MuchasSubidas,
     /// Ese token, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
@@ -98,9 +100,9 @@ impl From<ErrorBusqueda> for ErrorApi {
         match error {
             ErrorBusqueda::Sesion(error) => error.into(),
             ErrorBusqueda::ConsultaLarga => Self::NoValido("Escribe como máximo 500 caracteres."),
-            ErrorBusqueda::MuchasPalabras => {
-                Self::NoValido("Busca como máximo 16 palabras distintas.")
-            }
+            ErrorBusqueda::MuchasPalabras => Self::NoValido(
+                "Busca como máximo 16 palabras distintas, sin contar las comunes como «de» o «la».",
+            ),
             ErrorBusqueda::MuchasBusquedas => Self::MuchasBusquedas,
             ErrorBusqueda::Tardanza => Self::BusquedaLenta,
             ErrorBusqueda::Base(causa) => Self::base_caida("Una búsqueda", &causa),
@@ -152,6 +154,12 @@ impl IntoResponse for ErrorApi {
             Self::Tardanza => (
                 StatusCode::REQUEST_TIMEOUT,
                 cuerpo("La petición tardó demasiado en llegar."),
+            )
+                .into_response(),
+            Self::MuchasPeticiones => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                cuerpo("Tienes demasiadas peticiones a la vez. Intenta de nuevo en un segundo."),
             )
                 .into_response(),
             Self::MuchasSubidas => (

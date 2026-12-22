@@ -14,7 +14,6 @@ use crate::sesion::{ErrorSesion, Sesion};
 
 const FICHAS_MAXIMAS: i32 = 10;
 const CONSULTA_MAXIMA: usize = 500;
-const PALABRAS_MAXIMAS: usize = 16;
 const TOKENS_POR_BUSQUEDA: usize = 1500;
 const TOKENS_POR_FRAGMENTO: usize = 800;
 const CARACTERES_POR_TOKEN: usize = 3;
@@ -81,9 +80,12 @@ impl From<ErrorSesion> for ErrorBusqueda {
 
 impl From<sqlx::Error> for ErrorBusqueda {
     fn from(error: sqlx::Error) -> Self {
-        // `query_canceled`: pasó del límite que pone `leer_como`.
         if tiene_codigo(&error, "57014") {
+            // `query_canceled`: pasó del límite que pone `leer_como`.
             Self::Tardanza
+        } else if tiene_codigo(&error, "CB001") {
+            // Lo pone `interpretar_consulta`.
+            Self::MuchasPalabras
         } else {
             Self::Base(error)
         }
@@ -121,6 +123,7 @@ pub async fn buscar(
     let turno = contexto
         .busquedas
         .tomar(sesion.sujeto)
+        .await
         .ok_or(ErrorBusqueda::MuchasBusquedas)?;
     // En su propia tarea: si quien busca se desconecta, la base sigue ocupada y el turno no
     // debe quedar libre antes de tiempo.
@@ -172,20 +175,18 @@ async fn encontrar(
     }
 }
 
-/// Lo que se escribió, como lo espera `interpretar_consulta`: un término por renglón y uno
-/// vacío entre alternativas. Sin nada que buscar queda vacío.
+/// Lo que se escribió, como lo espera `interpretar_consulta`. Sin nada que buscar queda vacío.
 fn interpretar(consulta: &str) -> Result<String, ErrorBusqueda> {
     if consulta.trim().chars().count() > CONSULTA_MAXIMA {
         return Err(ErrorBusqueda::ConsultaLarga);
     }
     let consulta = sin_guiones_sueltos(&consulta.replace(char::is_control, " "));
-    let mut palabras = HashSet::new();
     let mut alternativas = vec![Vec::new()];
     let mut resto = consulta.trim_start();
     while !resto.is_empty() {
-        let (excluye, sin_guion) = match resto.strip_prefix('-') {
-            Some(sin_guion) => ("-", sin_guion),
-            None => ("", resto),
+        let (signo, sin_guion) = match resto.strip_prefix('-') {
+            Some(sin_guion) => ('-', sin_guion),
+            None => ('+', resto),
         };
         let (texto, siguiente) = match sin_guion.strip_prefix('"') {
             Some(frase) => frase.split_once('"').unwrap_or((frase, "")),
@@ -197,24 +198,15 @@ fn interpretar(consulta: &str) -> Result<String, ErrorBusqueda> {
         };
         if resto.starts_with(texto) && texto.eq_ignore_ascii_case("or") {
             alternativas.push(Vec::new());
-        } else {
-            let texto = texto.to_lowercase();
-            let sueltas = texto.split(|c: char| !c.is_alphanumeric());
-            palabras.extend(sueltas.filter(|p| !p.is_empty()).map(str::to_owned));
-            let termino = format!("{excluye}{texto}");
-            let actual = alternativas.last_mut().expect("empieza con una");
+        } else if texto.contains(char::is_alphanumeric) {
             // Lo que no trae letras ni números no busca nada.
-            if texto.contains(char::is_alphanumeric) && !actual.contains(&termino) {
-                actual.push(termino);
-            }
+            let actual = alternativas.last_mut().expect("empieza con una");
+            actual.push(format!("{signo}{texto}"));
         }
         resto = siguiente.trim_start();
     }
-    if palabras.len() > PALABRAS_MAXIMAS {
-        return Err(ErrorBusqueda::MuchasPalabras);
-    }
     // Con solo exclusiones no hay nada que buscar.
-    alternativas.retain(|terminos| terminos.iter().any(|t| !t.starts_with('-')));
+    alternativas.retain(|terminos| terminos.iter().any(|t| t.starts_with('+')));
     let alternativas: Vec<String> = alternativas.iter().map(|t| t.join("\n")).collect();
     Ok(alternativas.join("\n\n"))
 }

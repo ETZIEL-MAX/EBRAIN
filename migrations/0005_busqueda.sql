@@ -5,9 +5,13 @@ CREATE TEXT SEARCH CONFIGURATION espanol_sin_acentos (COPY = pg_catalog.spanish)
 ALTER TEXT SEARCH CONFIGURATION espanol_sin_acentos
     ALTER MAPPING FOR word, hword, hword_part WITH unaccent, spanish_stem;
 
--- Lo que hay que buscar. Recibe un término por renglón, como lo escribe el programa: varias
--- palabras juntas son una frase, «-» al principio excluye y un renglón vacío separa
--- alternativas. Cada término vale con acentos o sin ellos, también para excluir.
+-- Lo que hay que buscar. Recibe un término por renglón, como lo escribe el programa: empieza
+-- con «+» si se busca o con «-» si se excluye, varias palabras juntas son una frase y un
+-- renglón vacío separa alternativas. Cada término vale con acentos o sin ellos, también para
+-- excluir. Lo repetido cuenta una vez, aunque cambie el plural o el orden.
+--
+-- Con más de 16 palabras distintas falla con el código CB001. No cuentan las vacías, como
+-- «de», y se comparan por su raíz.
 --
 -- `con` y `sin` son lo mismo leído solo de una forma: con ellas se calcula la relevancia.
 -- `marcas` son los términos sueltos, para señalarlos en el texto: con alternativas de varias
@@ -21,6 +25,7 @@ CREATE FUNCTION interpretar_consulta(
     AS $$
     DECLARE
         termino text;
+        signo text;
         t_con tsquery;
         t_sin tsquery;
         ambas tsquery;
@@ -29,6 +34,11 @@ CREATE FUNCTION interpretar_consulta(
         a_con tsquery := '';
         a_sin tsquery := '';
         excluidas tsquery := '';
+        -- Lo que ya se leyó: en la alternativa, en las anteriores y en toda la consulta.
+        claves text[] := '{}';
+        vistas text[] := '{}';
+        marcadas text[] := '{}';
+        palabras text[] := '{}';
     BEGIN
         cualquiera := '';
         con := '';
@@ -36,8 +46,10 @@ CREATE FUNCTION interpretar_consulta(
         marcas := '';
         FOREACH termino IN ARRAY string_to_array(consulta || E'\n', E'\n') LOOP
             IF termino = '' THEN
+                claves := ARRAY(SELECT c FROM unnest(claves) c ORDER BY c);
                 -- Con solo exclusiones habría que recorrerlo todo: no cuenta.
-                IF numnode(a_cualquiera) > 0 THEN
+                IF numnode(a_cualquiera) > 0 AND claves::text <> ALL (vistas) THEN
+                    vistas := vistas || claves::text;
                     cualquiera := cualquiera || (a_cualquiera && excluidas);
                     con := con || a_con;
                     sin := sin || a_sin;
@@ -46,17 +58,36 @@ CREATE FUNCTION interpretar_consulta(
                 a_con := '';
                 a_sin := '';
                 excluidas := '';
+                claves := '{}';
                 CONTINUE;
             END IF;
-            t_con := phraseto_tsquery('spanish', ltrim(termino, '-'));
+            signo := left(termino, 1);
+            termino := substr(termino, 2);
+            t_con := phraseto_tsquery('spanish', termino);
             -- Una palabra vacía lo es como se escribió: «más» lo es y «té» no.
             CONTINUE WHEN numnode(t_con) = 0;
-            t_sin := phraseto_tsquery('spanish', sin_acentos(ltrim(termino, '-')));
+            t_sin := phraseto_tsquery('spanish', sin_acentos(termino));
             ambas := CASE WHEN t_con = t_sin THEN t_con ELSE t_con || t_sin END;
-            IF starts_with(termino, '-') THEN
+            CONTINUE WHEN signo || ambas::text = ANY (claves);
+            claves := claves || (signo || ambas::text);
+            -- Las partes de «norte-sur» cuentan; la palabra completa, además, no.
+            palabras := ARRAY(
+                SELECT unnest(palabras)
+                UNION
+                SELECT unnest(tsvector_to_array(
+                    to_tsvector('spanish', replace(termino, '-', ' '))
+                ))
+            );
+            IF cardinality(palabras) > 16 THEN
+                RAISE 'demasiadas palabras' USING ERRCODE = 'CB001';
+            END IF;
+            IF signo = '-' THEN
                 excluidas := excluidas && !!ambas;
             ELSE
-                marcas := marcas || ambas;
+                IF ambas::text <> ALL (marcadas) THEN
+                    marcadas := marcadas || ambas::text;
+                    marcas := marcas || ambas;
+                END IF;
                 a_cualquiera := a_cualquiera && ambas;
                 a_con := a_con && t_con;
                 a_sin := a_sin && t_sin;

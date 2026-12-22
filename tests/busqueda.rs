@@ -358,7 +358,7 @@ async fn las_funciones_solas_no_devuelven_nada_ajeno() {
     let e = empresa(&b).await;
     let c = b.contexto();
     nota(&c, e.luis_ventas, "Borrador", "norte").await;
-    let consulta = "norte\n\nfactura\n\nsueldos\n\nplan";
+    let consulta = "+norte\n\n+factura\n\n+sueldos\n\n+plan";
     let candidatos = "SELECT id FROM buscar_candidatos($1, 1000)";
 
     for (sujeto, visibles) in [
@@ -827,39 +827,103 @@ async fn excluir_vale_con_y_sin_acentos() {
     }
 }
 
+/// Entre comillas, el guion es parte de lo que se busca.
+#[tokio::test]
+async fn una_frase_puede_empezar_con_guion() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    nota(&c, e.ana_ventas, "Frío", "el congelador va a -5 grados").await;
+    nota(&c, e.ana_ventas, "Tibio", "el congelador va a 8 grados").await;
+
+    for (consulta, esperado) in [
+        ("\"-5 grados\"", "Frío"),
+        ("congelador \"-5 grados\"", "Frío"),
+        ("congelador -\"-5 grados\"", "Tibio"),
+        ("congelador -\"8 grados\"", "Frío"),
+        ("congelador -8", "Frío"),
+    ] {
+        let encontrados = titulos(&c, e.ana_ventas, consulta).await;
+        assert_eq!(encontrados, [esperado], "{consulta}");
+    }
+}
+
+/// Repetir lo mismo, aunque cambie el plural o el orden, no da más trabajo.
+#[tokio::test]
+async fn lo_repetido_se_busca_una_vez() {
+    let b = base_de_prueba().await;
+    for (repetida, sencilla) in [
+        ("+factura\n\n+facturas\n\n+factura", "+factura"),
+        ("+factura\n+facturas", "+factura"),
+        ("+nómina\n\n+nomina", "+nomina"),
+        (
+            "+factura\n+norte\n\n+norte\n+facturas\n\n+sur",
+            "+factura\n+norte\n\n+sur",
+        ),
+        ("+factura\n-sur\n\n-sur\n+factura\n-sur", "+factura\n-sur"),
+        // Esto no es lo mismo.
+        ("+factura\n-sur\n\n+factura", "+factura\n-sur\n\n+factura"),
+    ] {
+        let leidas: Vec<String> = sqlx::query_scalar(
+            "SELECT interpretar_consulta(consulta)::text FROM unnest($1::text[]) consulta",
+        )
+        .bind([repetida, sencilla])
+        .fetch_all(&b.propietario)
+        .await
+        .unwrap();
+        assert_eq!(leidas[0], leidas[1], "{repetida}");
+    }
+    let distintas: i32 = sqlx::query_scalar(
+        "SELECT numnode((interpretar_consulta(E'+factura\\n-sur\\n\\n+factura')).cualquiera)",
+    )
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+    assert_eq!(distintas, 6);
+}
+
 #[tokio::test]
 async fn hasta_16_palabras_distintas() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
-    nota(&c, e.ana_ventas, "Nota", "zafiro").await;
+    let frase = "¿Cuál es el estado de la factura que el proveedor de la bodega del norte le \
+                 mandó a la empresa, y por qué no se ha pagado en lo que va de este mes ni en \
+                 el otro, si ya se había hablado con ellos?";
+    nota(&c, e.ana_ventas, "Nota", &format!("zafiro. {frase}")).await;
     let ana = Cliente::nuevo(&b, e.ana_ventas).await;
     let palabras = |cuantas: usize, union: &str| {
         let otras: Vec<String> = (1..cuantas).map(|i| format!("x{i}")).collect();
         format!("zafiro{union}{}", otras.join(union))
     };
 
-    // Repetir no cuenta, tampoco con mayúsculas.
+    // Repetir no cuenta, tampoco en plural o con mayúsculas. «De», «la» y otras así, tampoco.
     for consulta in [
         palabras(16, " OR "),
         "zafiro ".repeat(60),
-        "zafiro ZAFIRO OR Zafiro ".repeat(20),
+        "zafiro ZAFIRO OR Zafiros ".repeat(20),
+        palabras(16, " OR ") + " OR de OR la OR el OR que OR en OR zafiros",
+        frase.to_owned(),
     ] {
-        assert_eq!(titulos(&c, e.ana_ventas, &consulta).await, ["Nota"]);
+        let encontrados = titulos(&c, e.ana_ventas, &consulta).await;
+        assert_eq!(encontrados, ["Nota"], "{consulta}");
     }
     for consulta in [
         palabras(17, " OR "),
         palabras(17, " "),
         // Sin espacios también son varias.
         palabras(17, ","),
+        palabras(17, "-"),
         format!("\"{}\"", palabras(17, " ")),
+        format!("{} -x17", palabras(16, " ")),
     ] {
         let consulta = consulta.replace(' ', "+").replace('"', "%22");
         assert_eq!(
             ana.get(&format!("/api/buscar?q={consulta}")).await,
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                r#"{"error":"Busca como máximo 16 palabras distintas."}"#.to_owned()
+                r#"{"error":"Busca como máximo 16 palabras distintas, sin contar las comunes como «de» o «la»."}"#
+                    .to_owned()
             )
         );
     }
@@ -1091,8 +1155,11 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
         // Mientras espera ya soltó la única conexión y su turno.
         let mientras = async {
             tokio::time::sleep(PASO / 2).await;
-            let _uno = ana.contexto.busquedas.tomar(e.ana_ventas).unwrap();
-            let _dos = ana.contexto.busquedas.tomar(e.ana_ventas).unwrap();
+            let _uno = ana.contexto.busquedas.tomar(e.ana_ventas).await.unwrap();
+            let _dos = ana.contexto.busquedas.tomar(e.ana_ventas).await.unwrap();
+            let peticiones = (0..4).map(|_| ana.contexto.peticiones.tomar(e.ana_ventas));
+            let turnos = join_all(peticiones).await;
+            assert!(turnos.iter().all(Option::is_some));
             drop(b.bases.leer_como(e.ana_ventas).await.unwrap());
             inicio.elapsed()
         };
@@ -1104,24 +1171,28 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
     }
 }
 
+/// Contextos y clientes que comparten turnos, con las conexiones del servidor de verdad.
+async fn clientes<const N: usize>(b: &mut BasePrueba, sujetos: [Uuid; N]) -> [Cliente; N] {
+    b.config.conexiones_por_reserva = 5;
+    b.bases = Bases::conectar(&b.config).await.unwrap();
+    let contexto = b.contexto();
+    let mut clientes = Vec::new();
+    for sujeto in sujetos {
+        let mut cliente = Cliente::nuevo(b, sujeto).await;
+        cliente.contexto = contexto.clone();
+        clientes.push(cliente);
+    }
+    clientes.try_into().ok().unwrap()
+}
+
+const UN_MOMENTO: Duration = Duration::from_millis(400);
+
 /// Con las búsquedas detenidas en la base.
 #[tokio::test]
 async fn hay_un_maximo_de_busquedas_a_la_vez() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
-    // Las del servidor de verdad.
-    b.config.conexiones_por_reserva = 5;
-    b.bases = Bases::conectar(&b.config).await.unwrap();
-    let c = b.contexto();
-    let mut clientes = Vec::new();
-    for sujeto in [e.ana_ventas, e.beto_compras, e.luis_ventas] {
-        let mut cliente = Cliente::nuevo(&b, sujeto).await;
-        cliente.contexto = c.clone();
-        clientes.push(cliente);
-    }
-    let [ana, beto, luis] = &clientes[..] else {
-        unreachable!()
-    };
+    let [ana, beto, luis] = clientes(&mut b, [e.ana_ventas, e.beto_compras, e.luis_ventas]).await;
     let ruta = "/api/buscar?q=norte";
     let lleno = (
         StatusCode::TOO_MANY_REQUESTS,
@@ -1136,26 +1207,104 @@ async fn hay_un_maximo_de_busquedas_a_la_vez() {
         .unwrap();
 
     // Ana se va sin esperar: sus dos búsquedas siguen en la base y ocupan sus turnos.
-    let un_momento = Duration::from_millis(400);
     let dos = async { tokio::join!(ana.get(ruta), ana.get(ruta)) };
-    assert!(timeout(un_momento, dos).await.is_err(), "no esperaron");
-    assert_eq!(ana.get(ruta).await, lleno);
-    // Tres en total.
+    assert!(timeout(UN_MOMENTO, dos).await.is_err(), "no esperaron");
+    let tercera = timeout(UN_MOMENTO, ana.get(ruta)).await;
+    assert_eq!(tercera.expect("esperó"), lleno);
+    // Tres en total: quien llega después espera un segundo, sin ocupar una conexión.
     let una = beto.get(ruta);
-    assert!(timeout(un_momento, una).await.is_err(), "no esperó");
-    let peticion = luis.peticion(ruta).await;
-    assert_eq!(peticion.headers()[header::RETRY_AFTER], "1");
-    assert_eq!(luis.get(ruta).await, lleno);
+    assert!(timeout(UN_MOMENTO, una).await.is_err(), "no esperó");
+    let inicio = Instant::now();
+    let espera = async { (luis.peticion(ruta).await, inicio.elapsed()) };
+    let mientras = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let conexiones = [(); 2].map(|()| b.bases.leer_como(e.luis_ventas));
+        timeout(UN_MOMENTO, join_all(conexiones)).await.is_ok()
+    };
+    let ((respuesta, tardo), conexiones) = tokio::join!(espera, mientras);
+    assert!(conexiones, "la espera ocupó una conexión");
+    assert_eq!(respuesta.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(respuesta.headers()[header::RETRY_AFTER], "1");
+    assert!(tardo >= Duration::from_secs(1), "no esperó: {tardo:?}");
     // Todavía hay conexiones para validar tokens.
-    let vacia = timeout(un_momento, luis.get("/api/buscar?q=")).await;
+    let vacia = timeout(UN_MOMENTO, luis.get("/api/buscar?q=")).await;
     assert_eq!(vacia.expect("no hubo conexión").0, StatusCode::OK);
 
-    candado.rollback().await.unwrap();
-    let limite = Instant::now() + Duration::from_secs(20);
-    while ana.get(ruta).await.0 != StatusCode::OK {
-        assert!(Instant::now() < limite, "los turnos no quedaron libres");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // Si en ese segundo se desocupa un lugar, se atiende.
+    let desocupar = async {
+        tokio::time::sleep(UN_MOMENTO).await;
+        candado.rollback().await.unwrap();
+    };
+    let ((codigo, _), ()) = tokio::join!(luis.get(ruta), desocupar);
+    assert_eq!(codigo, StatusCode::OK);
+}
+
+/// Cada apertura tarda, como con muchos documentos.
+async fn aperturas_lentas(b: &BasePrueba) {
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION fragmento_para_abrir(fragmento uuid) RETURNS uuid
+             LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+             AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN fragmento; END $$",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quien_pide_mucho_no_detiene_a_los_demas() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let [ana, beto] = clientes(&mut b, [e.ana_ventas, e.beto_compras]).await;
+    aperturas_lentas(&b).await;
+    let ruta = format!("/api/fragmentos/{}", e.cotizacion.fragmento);
+
+    let muchas = join_all((0..150).map(async |_| {
+        let inicio = Instant::now();
+        (ana.get(&ruta).await, inicio.elapsed())
+    }));
+    let otra = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let inicio = Instant::now();
+        let codigo = beto.get("/api/buscar?q=acero").await.0;
+        (codigo, inicio.elapsed())
+    };
+    let (muchas, (codigo, tardo)) = tokio::join!(muchas, otra);
+
+    assert_eq!(codigo, StatusCode::OK);
+    assert!(tardo < Duration::from_secs(1), "{tardo:?}");
+    let (abiertas, rechazadas): (Vec<_>, Vec<_>) = muchas
+        .into_iter()
+        .partition(|((codigo, _), _)| *codigo == StatusCode::OK);
+    assert!(abiertas.len() >= 4, "{}", abiertas.len());
+    // Solo caben dieciséis esperando: las demás no llenan la espera.
+    let de_inmediato = rechazadas
+        .iter()
+        .filter(|(_, tardo)| *tardo < Duration::from_secs(1));
+    let de_inmediato = de_inmediato.count();
+    assert!(de_inmediato >= 100, "{de_inmediato}");
+    for (respuesta, _) in rechazadas {
+        assert_eq!(
+            respuesta,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"Tienes demasiadas peticiones a la vez. Intenta de nuevo en un segundo."}"#
+                    .to_owned()
+            )
+        );
     }
+    // Todos los turnos quedaron libres.
+    let cuatro = || join_all((0..4).map(|_| ana.get(&ruta)));
+    let otras = cuatro().await;
+    assert!(otras.iter().all(|(codigo, _)| *codigo == StatusCode::OK));
+
+    // Irse no sirve para saltarse el límite: el turno se libera cuando la base termina.
+    let un_poco = Duration::from_millis(100);
+    assert!(timeout(un_poco, cuatro()).await.is_err(), "no tardaron");
+    let peticiones = &ana.contexto.peticiones;
+    let turno = timeout(Duration::from_millis(10), peticiones.tomar(e.ana_ventas)).await;
+    assert!(turno.is_err(), "el turno quedó libre antes de tiempo");
+    assert!(peticiones.tomar(e.ana_ventas).await.is_some());
 }
 
 // Rapidez
@@ -1309,7 +1458,8 @@ async fn medio_millon_en_menos_de_300_ms() {
     drop(tx);
     assert_eq!(visibles, i64::from(FRAGMENTOS / 10) + 2);
 
-    let consultas = ["zafiro", "factura", "fácturas recibo OR factura"];
+    let repetida = ["factura"; 40].join(" OR ");
+    let consultas = ["zafiro", "factura", "fácturas recibo OR factura", &repetida];
     let mut lentas = Vec::new();
     let tiempos = medianas(&c, e.luis_ventas, consultas, FICHAS).await;
     for (consulta, tiempo) in consultas.into_iter().zip(tiempos) {

@@ -8,15 +8,17 @@ use axum::extract::FromRef;
 use crate::config::Config;
 use crate::db::Bases;
 use crate::originales::Originales;
-use crate::turnos::Turnos;
+use crate::turnos::{Cupo, Turnos};
 
 #[derive(Clone)]
 pub struct Contexto {
     pub bases: Bases,
     pub originales: Originales,
+    /// Para cualquier petición con sesión. Los otros dos se suman a este.
+    pub peticiones: Turnos,
     /// Uno por sujeto y dos en total: cada subida ocupa además memoria y disco.
     pub subidas: Turnos,
-    /// Tres en total: de las conexiones de lectura siempre quedan para validar tokens.
+    /// Dos por sujeto y tres en total: de las conexiones de lectura siempre quedan para validar tokens.
     pub busquedas: Turnos,
     pub zona_horaria: String,
     pub espera_cuerpo: Duration,
@@ -26,11 +28,13 @@ pub struct Contexto {
 impl Contexto {
     /// Con lo que diga la configuración, sin comprobarlo.
     pub fn nuevo(bases: Bases, config: &Config) -> Self {
+        let cupo = |lugares, en_espera| Cupo { lugares, en_espera };
         Self {
             bases,
             originales: Originales::en(&config.datos),
-            subidas: Turnos::nuevos(2, 1),
-            busquedas: Turnos::nuevos(3, 2),
+            peticiones: Turnos::por_sujeto(cupo(4, 16)),
+            subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 0)),
+            busquedas: Turnos::por_sujeto(cupo(2, 0)).en_total(cupo(3, 16)),
             zona_horaria: config.zona_horaria.clone(),
             espera_cuerpo: config.espera_cuerpo,
             paso: config.paso,

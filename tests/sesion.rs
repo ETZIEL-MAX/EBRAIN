@@ -10,6 +10,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::routing::get;
 use cerebro::administracion::{Administracion, NuevaArea, NuevoSujeto, Rol};
+use cerebro::api::EnTurno;
 use cerebro::config::Usuario;
 use cerebro::sesion::{self, ErrorSesion, Sesion, TipoSujeto};
 use comun::{BasePrueba, base_de_prueba, empresa};
@@ -43,8 +44,8 @@ async fn pedir(b: &BasePrueba, autorizacion: Option<&str>) -> Respuesta {
 /// Pide una ruta que solo existe aquí y que responde con el sujeto de la sesión.
 async fn pedir_con(b: &BasePrueba, autorizaciones: &[HeaderValue]) -> Respuesta {
     let rutas = Router::new()
-        .route("/yo", get(async |s: Sesion| s.sujeto.to_string()))
-        .with_state(b.bases.clone());
+        .route("/yo", get(async |s: EnTurno| s.sujeto.to_string()))
+        .with_state(b.contexto());
     let mut peticion = Request::get("/yo");
     for valor in autorizaciones {
         peticion = peticion.header(header::AUTHORIZATION, valor);
