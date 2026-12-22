@@ -2,11 +2,12 @@
 
 mod comun;
 
+use std::ffi::{OsStr, OsString};
 use std::process::{Command, Output};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::routing::get;
 use cerebro::administracion::{Administracion, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Usuario;
@@ -19,26 +20,33 @@ use uuid::Uuid;
 
 const SIN_PERMISO: &str = "42501";
 
+/// Un área sin restricciones.
+fn area(nombre: &str) -> NuevaArea<'_> {
+    NuevaArea {
+        nombre,
+        restringida: false,
+        solo_ia_local: false,
+    }
+}
+
 async fn administracion(b: &BasePrueba) -> Administracion {
     Administracion::conectar(&b.config).await.unwrap()
 }
 
-/// El identificador del único token de ese sujeto.
-async fn id_de_token(b: &BasePrueba, sujeto: Uuid) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM tokens WHERE sujeto_id = $1")
-        .bind(sujeto)
-        .fetch_one(&b.propietario)
-        .await
-        .unwrap()
+type Respuesta = (StatusCode, HeaderMap, String);
+
+async fn pedir(b: &BasePrueba, autorizacion: Option<&str>) -> Respuesta {
+    let autorizacion = autorizacion.map(|valor| HeaderValue::from_str(valor).unwrap());
+    pedir_con(b, autorizacion.as_slice()).await
 }
 
 /// Pide una ruta que solo existe aquí y que responde con el sujeto de la sesión.
-async fn pedir(b: &BasePrueba, autorizacion: Option<&str>) -> (StatusCode, HeaderMap, String) {
+async fn pedir_con(b: &BasePrueba, autorizaciones: &[HeaderValue]) -> Respuesta {
     let rutas = Router::new()
         .route("/yo", get(async |s: Sesion| s.sujeto.to_string()))
         .with_state(b.bases.clone());
     let mut peticion = Request::get("/yo");
-    if let Some(valor) = autorizacion {
+    for valor in autorizaciones {
         peticion = peticion.header(header::AUTHORIZATION, valor);
     }
     let respuesta = rutas
@@ -61,11 +69,12 @@ async fn token_valido_da_su_sujeto() {
         (e.ana_ventas, TipoSujeto::Persona, true),
         (e.ia_ventas, TipoSujeto::Ia, false),
     ] {
-        let token = admin.crear_token(sujeto, 30, puede_subir).await.unwrap();
+        let nuevo = admin.crear_token(sujeto, 30, puede_subir).await.unwrap();
+        let token = nuevo.texto;
 
         let esperada = Sesion {
             sujeto,
-            token: id_de_token(&b, sujeto).await,
+            token: nuevo.id,
             tipo,
             puede_subir,
         };
@@ -84,8 +93,16 @@ async fn el_token_es_largo_y_no_se_repite() {
     let e = empresa(&b).await;
     let admin = administracion(&b).await;
 
-    let uno = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
-    let otro = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
+    let uno = admin
+        .crear_token(e.ia_ventas, 30, false)
+        .await
+        .unwrap()
+        .texto;
+    let otro = admin
+        .crear_token(e.ia_ventas, 30, false)
+        .await
+        .unwrap()
+        .texto;
 
     assert_ne!(uno, otro);
     let azar = uno.strip_prefix("crb_").unwrap();
@@ -103,17 +120,23 @@ async fn vencido_revocado_e_inventado_dan_el_mismo_401() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let admin = administracion(&b).await;
-    let vencido = admin.crear_token(e.ana_ventas, 30, false).await.unwrap();
+    let vencido = admin
+        .crear_token(e.ana_ventas, 30, false)
+        .await
+        .unwrap()
+        .texto;
     sqlx::query("UPDATE tokens SET vence = now() - interval '1 second'")
         .execute(&b.propietario)
         .await
         .unwrap();
     let revocado = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
-    admin
-        .revocar(id_de_token(&b, e.ia_ventas).await)
+    admin.revocar(revocado.id).await.unwrap();
+    let revocado = revocado.texto;
+    let vigente = admin
+        .crear_token(e.luis_ventas, 30, false)
         .await
-        .unwrap();
-    let vigente = admin.crear_token(e.luis_ventas, 30, false).await.unwrap();
+        .unwrap()
+        .texto;
     let inventado = format!("crb_{}", "A".repeat(43));
 
     let mut respuestas = Vec::new();
@@ -142,6 +165,37 @@ async fn vencido_revocado_e_inventado_dan_el_mismo_401() {
     }
 }
 
+/// Un intermediario podría leer otra cabecera u otro trozo del valor que el cerebro.
+#[tokio::test]
+async fn una_autorizacion_dudosa_da_el_mismo_401() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let admin = administracion(&b).await;
+    let ana = admin.crear_token(e.ana_ventas, 30, false).await.unwrap();
+    let beto = admin.crear_token(e.beto_compras, 30, false).await.unwrap();
+    let [ana, beto] = [ana.texto, beto.texto].map(|token| format!("Bearer {token}"));
+    let valor = |texto: &str| HeaderValue::from_bytes(texto.as_bytes()).unwrap();
+    let sin_token = pedir(&b, None).await;
+    assert_eq!(sin_token.0, StatusCode::UNAUTHORIZED);
+
+    for autorizaciones in [
+        vec![valor(&ana), valor(&beto)],
+        vec![valor(&ana), valor(&ana)],
+        vec![valor(&ana), valor("Basic x")],
+        vec![valor("Basic x"), valor(&ana)],
+        vec![valor(&format!("{ana}, {beto}"))],
+        vec![valor(&format!("{ana} {beto}"))],
+        vec![valor(&ana.replace(' ', "  "))],
+        vec![valor(&format!("{ana} "))],
+        vec![valor(&format!("{ana}ñ"))],
+        vec![valor(&ana.replace("crb_", "crb_ñ"))],
+        vec![HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap()],
+    ] {
+        let respuesta = pedir_con(&b, &autorizaciones).await;
+        assert_eq!(respuesta, sin_token, "{autorizaciones:?}");
+    }
+}
+
 #[tokio::test]
 async fn la_base_no_guarda_el_token() {
     let b = base_de_prueba().await;
@@ -150,7 +204,8 @@ async fn la_base_no_guarda_el_token() {
         .await
         .crear_token(e.ia_ventas, 30, false)
         .await
-        .unwrap();
+        .unwrap()
+        .texto;
 
     let (fila, es_su_huella): (String, bool) =
         sqlx::query_as("SELECT t::text, hash = sha256(convert_to($1, 'UTF8')) FROM tokens t")
@@ -168,11 +223,15 @@ async fn revocar_aplica_en_la_siguiente_llamada() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let admin = administracion(&b).await;
-    let token = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
-    let otro = admin.crear_token(e.ana_ventas, 30, false).await.unwrap();
+    let nuevo = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
+    let (id, token) = (nuevo.id, nuevo.texto);
+    let otro = admin
+        .crear_token(e.ana_ventas, 30, false)
+        .await
+        .unwrap()
+        .texto;
     assert!(sesion::validar(&b.bases, &token).await.is_ok());
 
-    let id = id_de_token(&b, e.ia_ventas).await;
     admin.revocar(id).await.unwrap();
 
     let resultado = sesion::validar(&b.bases, &token).await;
@@ -189,7 +248,11 @@ async fn quitar_area_aplica_en_la_siguiente_llamada() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let admin = administracion(&b).await;
-    let token = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
+    let token = admin
+        .crear_token(e.ia_ventas, 30, false)
+        .await
+        .unwrap()
+        .texto;
     let ve = async || {
         let sesion = sesion::validar(&b.bases, &token).await.unwrap();
         let mut tx = b.bases.leer_como(sesion.sujeto).await.unwrap();
@@ -312,11 +375,6 @@ async fn los_errores_de_administracion_son_claros() {
     let e = empresa(&b).await;
     let admin = administracion(&b).await;
     let nadie = Uuid::new_v4();
-    let area = |nombre| NuevaArea {
-        nombre,
-        restringida: false,
-        solo_ia_local: false,
-    };
 
     let errores = [
         admin.crear_token(nadie, 30, false).await.map(drop),
@@ -339,7 +397,8 @@ async fn los_errores_de_administracion_son_claros() {
     ]
     .map(|resultado| resultado.unwrap_err().to_string());
 
-    let nombre_malo = "el nombre no puede estar vacío, empezar con «-» ni tener saltos de línea";
+    let nombre_malo =
+        "el nombre no puede estar vacío, empezar con «-» ni tener caracteres invisibles";
     let dias_malos = "los días de vigencia deben estar entre 1 y 3650";
     assert_eq!(
         errores,
@@ -357,6 +416,63 @@ async fn los_errores_de_administracion_son_claros() {
             nombre_malo,
         ]
     );
+}
+
+/// Dos nombres que se ven iguales harían dar un área a quien no es.
+#[tokio::test]
+async fn los_nombres_se_guardan_como_se_ven() {
+    let b = base_de_prueba().await;
+    let admin = administracion(&b).await;
+
+    for invisible in [
+        '\u{0}',
+        '\u{7}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{61c}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200f}',
+        '\u{2028}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{3164}',
+        '\u{fe0f}',
+        '\u{feff}',
+        '\u{e0041}',
+    ] {
+        for nombre in [format!("ven{invisible}tas"), format!("ventas{invisible}")] {
+            // Al final, lo que cuenta como espacio solo se recorta.
+            if nombre.trim() == "ventas" {
+                continue;
+            }
+            let resultado = admin.crear_area(area(&nombre)).await;
+            assert!(resultado.is_err(), "{nombre:?}");
+            let resultado = admin.crear_sujeto(&nombre, NuevoSujeto::Persona).await;
+            assert!(resultado.is_err(), "{nombre:?}");
+        }
+    }
+    assert!(admin.crear_area(area(" --restringida")).await.is_err());
+
+    admin
+        .crear_area(area("\t Diseño y compras \n"))
+        .await
+        .unwrap();
+    admin.iniciar(" José Núñez ").await.unwrap();
+    admin
+        .crear_sujeto(" María ", NuevoSujeto::Persona)
+        .await
+        .unwrap();
+    let guardados: Vec<String> = sqlx::query_scalar(
+        "SELECT nombre FROM areas UNION ALL SELECT nombre FROM sujetos ORDER BY nombre",
+    )
+    .fetch_all(&b.propietario)
+    .await
+    .unwrap();
+    assert_eq!(guardados, ["Diseño y compras", "José Núñez", "María"]);
 }
 
 #[tokio::test]
@@ -398,7 +514,7 @@ fn codigo(error: sqlx::Error) -> String {
 }
 
 /// Ejecuta el programa como lo haría quien administra, solo con la clave del gestor.
-fn cerebro(b: &BasePrueba, argumentos: &[&str]) -> Output {
+fn cerebro(b: &BasePrueba, argumentos: &[impl AsRef<OsStr>]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cerebro"))
         .args(argumentos)
         .env("CEREBRO_DB_SERVIDOR", &b.config.servidor)
@@ -418,10 +534,14 @@ fn cerebro(b: &BasePrueba, argumentos: &[&str]) -> Output {
 
 /// Lo que imprime un comando que termina bien.
 fn salida(b: &BasePrueba, argumentos: &[&str]) -> String {
+    salida_y_avisos(b, argumentos).0
+}
+
+fn salida_y_avisos(b: &BasePrueba, argumentos: &[&str]) -> (String, String) {
     let resultado = cerebro(b, argumentos);
-    let errores = String::from_utf8(resultado.stderr).unwrap();
-    assert!(resultado.status.success(), "{argumentos:?}: {errores}");
-    String::from_utf8(resultado.stdout).unwrap()
+    let avisos = String::from_utf8(resultado.stderr).unwrap();
+    assert!(resultado.status.success(), "{argumentos:?}: {avisos}");
+    (String::from_utf8(resultado.stdout).unwrap(), avisos)
 }
 
 #[tokio::test]
@@ -432,8 +552,12 @@ async fn se_administra_por_comandos() {
     let area = salida(&b, &["area", "crear", "nóminas", "--solo-ia-local"]);
     let ia = salida(&b, &["sujeto", "ia", "Claude"]);
     let (area, ia) = (area.trim_end(), ia.trim_end());
-    salida(&b, &["area", "asignar", ia, area]);
-    let token = salida(&b, &["token", "crear", ia, "--dias", "30", "--puede-subir"]);
+    let (_, avisos) = salida_y_avisos(&b, &["area", "asignar", ia, area, "--responsable"]);
+    assert!(avisos.contains("responsable"), "{avisos}");
+    let (_, avisos) = salida_y_avisos(&b, &["area", "asignar", ia, area]);
+    assert!(avisos.contains("lector"), "{avisos}");
+    let (token, avisos) =
+        salida_y_avisos(&b, &["token", "crear", ia, "--dias", "30", "--puede-subir"]);
 
     // La salida es el token y nada más, para poder guardarla con «>».
     let token = token.strip_suffix('\n').unwrap().trim_end_matches('\r');
@@ -442,8 +566,10 @@ async fn se_administra_por_comandos() {
     assert!(sesion.puede_subir);
 
     let id = sesion.token.to_string();
+    assert!(avisos.contains(&id) && !avisos.contains(token), "{avisos}");
     let lista = salida(&b, &["token", "lista"]);
     assert!(lista.contains(&id) && lista.contains("Claude"), "{lista}");
+    assert!(lista.contains(ia), "{lista}");
     assert!(!lista.contains(token));
     let areas = salida(&b, &["area", "lista"]);
     assert!(
@@ -488,4 +614,30 @@ async fn un_comando_mal_escrito_no_repite_el_token() {
         assert!(texto.starts_with("Error: "), "{texto}");
         assert!(!texto.contains(&token), "{texto}");
     }
+}
+
+/// Un argumento que el sistema acepta pero que no es Unicode.
+#[cfg(unix)]
+fn no_unicode() -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(b"Jos\xe9".to_vec())
+}
+
+#[cfg(windows)]
+fn no_unicode() -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(&[0x4a, 0xd800])
+}
+
+#[tokio::test]
+async fn un_argumento_que_no_es_unicode_da_un_error_claro() {
+    let b = base_de_prueba().await;
+
+    let resultado = cerebro(&b, &["sujeto".into(), "persona".into(), no_unicode()]);
+
+    assert_eq!(resultado.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(resultado.stderr).unwrap().trim_end(),
+        "Error: el argumento 3 tiene caracteres que no son texto Unicode válido"
+    );
 }

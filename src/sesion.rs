@@ -29,6 +29,9 @@ pub enum ErrorSesion {
 }
 
 pub async fn validar(bases: &Bases, token: &str) -> Result<Sesion, ErrorSesion> {
+    if !tiene_forma_de_token(token) {
+        return Err(ErrorSesion::Invalido);
+    }
     let fila: Option<(Uuid, Uuid, String, bool)> =
         sqlx::query_as("SELECT sujeto, token, tipo, puede_subir FROM sesion_de_token($1)")
             .bind(huella(token))
@@ -49,6 +52,16 @@ pub async fn validar(bases: &Bases, token: &str) -> Result<Sesion, ErrorSesion> 
         token,
         tipo,
         puede_subir,
+    })
+}
+
+/// `crb_` y 32 bytes en base64url, sin relleno.
+fn tiene_forma_de_token(texto: &str) -> bool {
+    texto.strip_prefix("crb_").is_some_and(|azar| {
+        azar.len() == 43
+            && azar
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     })
 }
 

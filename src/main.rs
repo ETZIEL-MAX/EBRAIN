@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use cerebro::administracion::{Administracion, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
 use cerebro::db::Bases;
@@ -50,7 +50,17 @@ async fn main() -> ExitCode {
 }
 
 async fn ejecutar() -> anyhow::Result<()> {
-    let argumentos: Vec<String> = std::env::args().skip(1).collect();
+    let argumentos = std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(i, argumento)| {
+            // Tampoco aquí se repite lo escrito.
+            argumento.into_string().map_err(|_| {
+                let lugar = i + 1;
+                anyhow!("el argumento {lugar} tiene caracteres que no son texto Unicode válido")
+            })
+        })
+        .collect::<anyhow::Result<Vec<String>>>()?;
     let argumentos: Vec<&str> = argumentos.iter().map(String::as_str).collect();
     match argumentos[..] {
         ["preparar"] => {
@@ -95,13 +105,13 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
         ["area", "asignar", sujeto, area, resto @ ..] => {
             let [responsable] = opciones(resto, ["--responsable"])?;
             let (sujeto, area) = (identificador(sujeto)?, identificador(area)?);
-            let rol = if responsable {
-                Rol::Responsable
+            let (rol, nombre) = if responsable {
+                (Rol::Responsable, "responsable")
             } else {
-                Rol::Lector
+                (Rol::Lector, "lector")
             };
             conectar().await?.asignar_area(sujeto, area, rol).await?;
-            eprintln!("Área asignada.");
+            eprintln!("Área asignada. Su rol en ella ahora es: {nombre}.");
         }
         ["area", "quitar", sujeto, area] => {
             let (sujeto, area) = (identificador(sujeto)?, identificador(area)?);
@@ -135,8 +145,9 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
                 .await?
                 .crear_token(sujeto, dias, puede_subir)
                 .await?;
-            println!("{token}");
+            println!("{}", token.texto);
             eprintln!("Guárdalo ahora: no se puede volver a mostrar.");
+            eprintln!("Para revocarlo: cerebro token revocar {}", token.id);
         }
         ["token", "revocar", token] => {
             let token = identificador(token)?;

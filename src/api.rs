@@ -35,9 +35,10 @@ where
     type Rejection = ErrorApi;
 
     async fn from_request_parts(partes: &mut Parts, estado: &S) -> Result<Self, ErrorApi> {
-        let token = partes
-            .headers
-            .get(AUTHORIZATION)
+        // Con dos cabeceras, un intermediario podría haber revisado la otra.
+        let mut cabeceras = partes.headers.get_all(AUTHORIZATION).iter();
+        let unica = cabeceras.next().filter(|_| cabeceras.next().is_none());
+        let token = unica
             .and_then(|valor| valor.to_str().ok()?.split_once(' '))
             .filter(|(esquema, _)| esquema.eq_ignore_ascii_case("bearer"))
             .map(|(_, token)| token)
@@ -74,13 +75,17 @@ mod tests {
     }
 
     async fn pedir(ruta: &str) -> (u16, String) {
+        pedir_con(ruta, &format!("crb_{}", "A".repeat(43))).await
+    }
+
+    async fn pedir_con(ruta: &str, token: &str) -> (u16, String) {
         // «/privada» solo existe aquí, para probar qué pasa al pedir la sesión.
         let rutas = rutas(bases_caidas()).merge(
             Router::new()
                 .route("/privada", get(async |_: Sesion| ()))
                 .with_state(bases_caidas()),
         );
-        let peticion = Request::get(ruta).header(AUTHORIZATION, "Bearer crb_x");
+        let peticion = Request::get(ruta).header(AUTHORIZATION, format!("Bearer {token}"));
         let respuesta = rutas
             .oneshot(peticion.body(Body::empty()).unwrap())
             .await
@@ -104,5 +109,28 @@ mod tests {
         );
         assert_eq!(pedir("/salud").await, esperado);
         assert_eq!(pedir("/privada").await, esperado);
+    }
+
+    /// Lo que no puede ser un token se rechaza sin ocupar la base, que aquí no responde.
+    #[tokio::test]
+    async fn un_token_mal_formado_no_llega_a_la_base() {
+        let azar = "A".repeat(43);
+        for token in [
+            String::new(),
+            "crb_".to_owned(),
+            azar.clone(),
+            format!("crb_{}", &azar[1..]),
+            format!("crb_{azar}A"),
+            format!("CRB_{azar}"),
+            format!("crb_{}=", &azar[1..]),
+            format!("crb_{}+", &azar[1..]),
+            format!("crb_{}/", &azar[1..]),
+        ] {
+            assert_eq!(pedir_con("/privada", &token).await.0, 401, "{token}");
+        }
+        for final_valido in ["-", "_", "z", "9"] {
+            let token = format!("crb_{}{final_valido}", &azar[1..]);
+            assert_eq!(pedir_con("/privada", &token).await.0, 503, "{token}");
+        }
     }
 }

@@ -40,6 +40,13 @@ pub enum Lista {
     Tokens,
 }
 
+pub struct TokenNuevo {
+    /// Sirve para revocarlo; no da acceso.
+    pub id: Uuid,
+    /// Es la única vez que se conoce: la base solo guarda su huella.
+    pub texto: String,
+}
+
 /// Entra como `cerebro_gestor`, que no puede leer el contenido.
 pub struct Administracion {
     gestor: PgPool,
@@ -53,7 +60,7 @@ impl Administracion {
 
     /// Crea al primer dueño.
     pub async fn iniciar(&self, nombre: &str) -> anyhow::Result<Uuid> {
-        comprobar_nombre(nombre)?;
+        let nombre = limpiar_nombre(nombre)?;
         let mut tx = self.gestor.begin().await?;
         // Sin esto, dos ejecuciones simultáneas verían que no hay dueño.
         sqlx::query("LOCK TABLE sujetos IN SHARE ROW EXCLUSIVE MODE")
@@ -78,7 +85,7 @@ impl Administracion {
     }
 
     pub async fn crear_sujeto(&self, nombre: &str, nuevo: NuevoSujeto) -> anyhow::Result<Uuid> {
-        comprobar_nombre(nombre)?;
+        let nombre = limpiar_nombre(nombre)?;
         let (tipo, externo) = match nuevo {
             NuevoSujeto::Persona => ("persona", false),
             NuevoSujeto::Ia { local } => ("ia", !local),
@@ -95,13 +102,13 @@ impl Administracion {
     }
 
     pub async fn crear_area(&self, nueva: NuevaArea<'_>) -> anyhow::Result<Uuid> {
-        comprobar_nombre(nueva.nombre)?;
+        let nombre = limpiar_nombre(nueva.nombre)?;
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO areas (id, nombre, restringida, solo_ia_local) VALUES ($1, $2, $3, $4)",
         )
         .bind(id)
-        .bind(nueva.nombre)
+        .bind(nombre)
         .bind(nueva.restringida)
         .bind(nueva.solo_ia_local)
         .execute(&self.gestor)
@@ -139,32 +146,32 @@ impl Administracion {
         Ok(())
     }
 
-    /// Devuelve el token. Es la única vez que se conoce: la base solo guarda su huella.
     pub async fn crear_token(
         &self,
         sujeto: Uuid,
         dias: u32,
         puede_subir: bool,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<TokenNuevo> {
         if !(1..=DIAS_MAXIMOS).contains(&dias) {
             bail!("los días de vigencia deben estar entre 1 y {DIAS_MAXIMOS}");
         }
         let mut azar = [0; 32];
         getrandom::fill(&mut azar).context("el sistema no dio números al azar")?;
-        let token = format!("crb_{}", BASE64_URL_SAFE_NO_PAD.encode(azar));
+        let id = Uuid::new_v4();
+        let texto = format!("crb_{}", BASE64_URL_SAFE_NO_PAD.encode(azar));
         sqlx::query(
             "INSERT INTO tokens (id, sujeto_id, hash, vence, puede_subir)
              VALUES ($1, $2, $3, now() + make_interval(days => $4), $5)",
         )
-        .bind(Uuid::new_v4())
+        .bind(id)
         .bind(sujeto)
-        .bind(huella(&token))
+        .bind(huella(&texto))
         .bind(i32::try_from(dias)?)
         .bind(puede_subir)
         .execute(&self.gestor)
         .await
         .map_err(explicar)?;
-        Ok(token)
+        Ok(TokenNuevo { id, texto })
     }
 
     /// `token` es el identificador que muestra la lista, no el token.
@@ -199,7 +206,7 @@ impl Administracion {
                  GROUP BY s.id ORDER BY s.nombre, s.id"
             }
             Lista::Tokens => {
-                "SELECT concat_ws(E'\\t', t.id, s.nombre,
+                "SELECT concat_ws(E'\\t', t.id, s.id, s.nombre,
                             CASE WHEN t.revocado THEN 'revocado'
                                  WHEN t.vence <= now() THEN 'vencido'
                                  ELSE 'vence el ' || to_char(t.vence, 'YYYY-MM-DD') END,
@@ -212,14 +219,37 @@ impl Administracion {
     }
 }
 
-/// Las listas usan un renglón por elemento, y un nombre como «--local» casi siempre
-/// es una opción mal colocada.
-fn comprobar_nombre(nombre: &str) -> anyhow::Result<()> {
+/// Un nombre como «--local» casi siempre es una opción mal colocada, y dos nombres que
+/// se ven iguales harían dar permisos a quien no es.
+fn limpiar_nombre(nombre: &str) -> anyhow::Result<&str> {
+    let nombre = nombre.trim();
     ensure!(
-        !nombre.trim().is_empty() && !nombre.starts_with('-') && !nombre.contains(char::is_control),
-        "el nombre no puede estar vacío, empezar con «-» ni tener saltos de línea"
+        !nombre.is_empty()
+            && !nombre.starts_with('-')
+            && !nombre.contains(|c: char| c.is_control() || es_invisible(c)),
+        "el nombre no puede estar vacío, empezar con «-» ni tener caracteres invisibles"
     );
-    Ok(())
+    Ok(nombre)
+}
+
+/// Lo que no se ve o cambia el orden en que se lee lo demás. Son los caracteres que
+/// Unicode llama «default ignorable», más los separadores de línea y las notas al margen.
+fn es_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{2800}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Traduce las restricciones de la base que puede romper quien administra.
