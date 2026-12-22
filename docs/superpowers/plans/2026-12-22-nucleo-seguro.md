@@ -35,6 +35,7 @@ Para el bloque 2 ya queda decidido: los embeddings van en tabla aparte `(fragmen
 - Los UUID son v4 y se generan en Rust. No se usa `RETURNING` en tablas con RLS.
 - El permiso se aplica antes de buscar. No se avisa que «hay resultados ocultos», ni con conteos.
 - **Ajeno e inexistente dan el mismo 404, con el mismo cuerpo, en todas las rutas.** 403 solo si el objeto es visible y falta permiso para la acción.
+- El código de producto abre transacciones con `leer_sesion(&Sesion)` y `escribir_sesion(&Sesion)`, que vuelven a comprobar el token después de leer el cuerpo de la petición.
 - No existe herramienta MCP para borrar o modificar.
 - `buscar` devuelve hasta 10 fichas y 1,500 tokens; `abrir_fragmento`, hasta 800. Se calcula 1 token por cada 3 caracteres.
 - En reposo, programa y PostgreSQL usan menos de 500 MB.
@@ -197,7 +198,7 @@ El token es `crb_` más 32 bytes aleatorios en base64url. Se guarda su SHA-256 y
 
 - Una IA no puede ninguna de las cuatro.
 - Subir exige `puede_subir`. Todo entra como `por_revisar`. Si es persona y eligió un área donde es responsable, o es responsable de una sola y no eligió, se confirma en la misma transacción. El dueño publica directo en cualquier área que elija.
-- `repetido` es verdadero solo si el sujeto **ya puede ver** otro documento con esa huella; entonces devuelve ese y no crea otro.
+- `repetido` es verdadero solo si ese contenido ya está `listo` en el área destino y el sujeto lo ve; o, sin área destino, si es un `por_revisar` propio o un `listo` visible. En otro caso se crea un documento nuevo.
 - Texto UTF-8 y, si no es válido, Windows-1252. Límite de 10 MB.
 - El original se guarda en `CEREBRO_DATOS/originales/ab/<sha256>`, con archivo temporal y `rename`, antes de la transacción. Nunca se usa el nombre que dio el usuario.
 - El fragmento de orden 0 contiene título, tipo, fecha y autor, para poder localizar cualquier archivo.
@@ -226,7 +227,7 @@ assert!(matches!(subir(b"  \n").await, Err(ErrorSubida::Vacio)));
 **Files:** Create: `migrations/0005_busqueda.sql`, `src/busqueda.rs`, `tests/busqueda.rs`. Modify: `src/api.rs`
 
 **Interfaces:**
-- Consumes: `leer_como`, `Sesion`, `Contexto`.
+- Consumes: `leer_sesion`, `Sesion`, `Contexto`.
 - Produces: `buscar(&Contexto, &Sesion, consulta: &str) -> Result<Vec<Ficha>>`; `Ficha { fragmento: Uuid, documento: Uuid, titulo, ubicacion, extracto: String, fecha }`, con extracto de hasta 240 caracteres; `abrir_fragmento(&Contexto, &Sesion, id: Uuid) -> Result<Option<FragmentoAbierto>>`; `tokens_aprox(&str) -> usize`.
 - Rutas: `GET /api/buscar?q=`, `GET /api/fragmentos/{id}`.
 
@@ -243,7 +244,7 @@ assert!(matches!(subir(b"  \n").await, Err(ErrorSubida::Vacio)));
 **Files:** Create: `migrations/0006_grafo.sql`, `src/grafo.rs`, `tests/grafo.rs`. Modify: `src/documentos.rs`, `src/api.rs`
 
 **Interfaces:**
-- Consumes: `leer_como`, `fragmentar`, `Contexto`.
+- Consumes: `leer_sesion`, `fragmentar`, `Contexto`.
 - Produces: `extraer(&str) -> Extraccion { nodos: Vec<NodoNuevo>, conexiones: Vec<ConexionNueva> }`; `ver_ficha(&Contexto, &Sesion, nodo: Uuid) -> Result<Option<FichaNodo>>`; `vecinos(&Contexto, &Sesion, nodo: Uuid, tipo: Option<&str>) -> Result<Vec<Vecino>>`, hasta 20; `Vecino { nodo, nombre, tipo_nodo, conexion, pruebas: Vec<Uuid> }`. `buscar` agrega a cada ficha `nodos: Vec<Uuid>`, hasta 5 visibles.
 - Rutas: `GET /api/nodos/{id}`, `GET /api/nodos/{id}/vecinos`.
 
@@ -275,7 +276,7 @@ assert!(vecinos(&c, &dueno, juan, None).await?.iter().any(|v| v.conexion == "gan
 - Produces: servidor MCP por HTTP en `/mcp`, con token `Bearer`; `registrar(&Bases, sujeto: Option<Uuid>, accion: &str, resultado: &str, detalle: serde_json::Value) -> Result<()>`.
 
 - **`/mcp` solo acepta sujetos de tipo `ia`;** una persona recibe 403. Así un token personal no evita la regla «solo IA local».
-- `rmcp` sin sesiones heredadas y con respuesta JSON. `Sesion` se toma de la petición HTTP en **cada** llamada, nunca al crear el servicio.
+- `rmcp` sin sesiones heredadas y con respuesta JSON. `Sesion` se toma de la petición HTTP en **cada** llamada, nunca al crear el servicio. El cuerpo tiene los mismos límites de tamaño y de tiempo que la API.
 - Se validan `Host` y `Origin`. `CEREBRO_HOSTS` agrega nombres permitidos; por defecto, solo la propia computadora.
 - Cada herramienta lleva `readOnlyHint: true` y `destructiveHint: false`. El texto de los documentos va en `contenido_de_documento`, y la descripción aclara que son datos, no instrucciones.
 - Se registran API y MCP, incluidos 401, 403 y 404, sin el token ni el texto devuelto. Si el registro falla, la consulta también falla.
