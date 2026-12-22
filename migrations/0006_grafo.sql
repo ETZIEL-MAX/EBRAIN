@@ -29,7 +29,11 @@ CREATE INDEX ON versiones (documento_id) WHERE NOT vigente;
 -- solo dice que alguien está subiendo algo. Es lo primero que se pide y quien lo tiene solo
 -- bloquea su propio documento; las demás acciones nunca lo piden, así que no pueden cruzarse.
 -- Quien espera más de 10 segundos recibe `lock_not_available` y no se guarda nada de su subida.
-CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS void
+--
+-- Devuelve los segundos que lleva con el turno. Crear nodos tarda más que usarlos, así que quien
+-- llama debe completar el tiempo antes de confirmar la transacción: al confirmarla se ve la nota
+-- y se suelta el turno.
+CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS double precision
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
     DECLARE
@@ -38,10 +42,12 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS v
         destinos uuid[];
         tipos text[];
         limite_anterior text := current_setting('lock_timeout');
+        inicio timestamptz;
     BEGIN
         -- El límite es solo para este turno.
         PERFORM set_config('lock_timeout', '10s', true);
         PERFORM pg_advisory_xact_lock(x'CE4EB4000003'::bigint);
+        inicio := clock_timestamp();
         PERFORM set_config('lock_timeout', limite_anterior, true);
         PERFORM FROM documentos
         WHERE id = documento AND estado = 'por_revisar' AND subido_por = sujeto_actual()
@@ -119,6 +125,7 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS v
             FROM unnest(fragmentos, origenes, destinos, tipos) p (fragmento, origen, destino, tipo)
             JOIN conexiones c USING (origen, destino, tipo)
             ON CONFLICT DO NOTHING;
+        RETURN extract(epoch FROM clock_timestamp() - inicio);
     END
     $$;
 

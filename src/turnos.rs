@@ -161,7 +161,8 @@ impl Lecturas {
     pub fn nuevas() -> Self {
         let cupo = |lugares, en_espera| Cupo { lugares, en_espera };
         Self {
-            busquedas: Turnos::por_sujeto(cupo(2, 0)).en_total(cupo(3, 16)),
+            // Cada sujeto tiene hasta cuatro peticiones a la vez: las dos que no caben esperan.
+            busquedas: Turnos::por_sujeto(cupo(2, 2)).en_total(cupo(3, 16)),
             grafo: Turnos::por_sujeto(cupo(2, 2)).en_total(cupo(3, 16)),
             todas: Fila::nueva(cupo(7, 64)),
             propios: None,

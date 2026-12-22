@@ -18,14 +18,9 @@ pub async fn a_paso<T>(paso: Duration, lectura: impl Future<Output = T>) -> T {
     resultado
 }
 
-/// Espera al siguiente múltiplo de `paso` desde `inicio`.
+/// Espera al siguiente múltiplo de `paso` desde `inicio`. Con cero no espera.
 pub async fn hasta_el_paso(inicio: Instant, paso: Duration) {
     sleep_until(inicio + al_siguiente(inicio.elapsed(), paso)).await;
-}
-
-/// Lo que falta para el siguiente múltiplo de `paso`.
-pub fn lo_que_falta(transcurrido: Duration, paso: Duration) -> Duration {
-    al_siguiente(transcurrido, paso).saturating_sub(transcurrido)
 }
 
 fn al_siguiente(transcurrido: Duration, paso: Duration) -> Duration {

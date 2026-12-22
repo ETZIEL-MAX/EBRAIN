@@ -99,15 +99,10 @@ async fn subir(
     let subida = tokio::spawn(async move {
         // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
         // dónde cae el borde.
-        let subida = a_paso(contexto.paso, async {
-            let subida =
-                documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area)
-                    .await;
-            if let Ok(subida) = &subida {
-                tokio::time::sleep(subida.espera).await;
-            }
-            subida
-        })
+        let subida = a_paso(
+            contexto.paso,
+            documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area),
+        )
         .await;
         drop((turno, sesion));
         subida

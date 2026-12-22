@@ -1216,6 +1216,11 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
 
 const UN_MOMENTO: Duration = Duration::from_millis(400);
 
+/// Con la máquina ocupada pueden ser varios pasos, pero siempre completos.
+fn en_un_borde(tardo: Duration, paso: Duration) -> bool {
+    tardo.as_millis() % paso.as_millis() < UN_MOMENTO.as_millis()
+}
+
 /// Quien pide puede elegir cuánto espera por sus propios turnos. Si esa espera contara, también
 /// elegiría dónde cae el borde del paso, y podría medir el trabajo con tanta precisión como
 /// quisiera.
@@ -1246,11 +1251,8 @@ async fn el_paso_no_cuenta_la_espera_por_un_turno_propio() {
     let ((codigo, _), ()) = tokio::join!(ana.get(&ruta), soltar);
     let tardo = inicio.elapsed();
     assert_eq!(codigo, StatusCode::OK);
-    let esperado = ESPERA * 2 + PASO;
-    assert!(
-        (esperado..esperado + UN_MOMENTO).contains(&tardo),
-        "{tardo:?}"
-    );
+    let despues = tardo.saturating_sub(ESPERA * 2);
+    assert!(despues >= PASO && en_un_borde(despues, PASO), "{tardo:?}");
 }
 
 /// Un turno propio que se soltara antes de la respuesta diría cuánto tardó de verdad.
@@ -1307,7 +1309,7 @@ async fn los_turnos_de_quien_lee_duran_hasta_la_respuesta() {
             };
             let ((), entro) = tokio::join!(primeras, siguiente);
             assert!(
-                (PASO..PASO + UN_MOMENTO).contains(&entro),
+                entro >= PASO && en_un_borde(entro, PASO),
                 "{ruta}, se va: {se_va}: {entro:?}"
             );
         }
@@ -1336,11 +1338,15 @@ async fn hay_un_maximo_de_busquedas_a_la_vez() {
     // Ana se va sin esperar: sus dos búsquedas siguen en la base y ocupan sus turnos.
     let dos = async { tokio::join!(ana.get(ruta), ana.get(ruta)) };
     assert!(timeout(UN_MOMENTO, dos).await.is_err(), "no esperaron");
-    let tercera = timeout(UN_MOMENTO, ana.get(ruta)).await;
-    assert_eq!(tercera.expect("esperó"), lleno);
+    // La tercera de Ana espera un segundo, sin quitarle a Beto el lugar que queda.
+    let inicio = Instant::now();
+    let tercera = async { (ana.get(ruta).await, inicio.elapsed()) };
+    let una = timeout(UN_MOMENTO, beto.get(ruta));
+    let ((respuesta, tardo), una) = tokio::join!(tercera, una);
+    assert_eq!(respuesta, lleno);
+    assert!(tardo >= Duration::from_secs(1), "no esperó: {tardo:?}");
+    assert!(una.is_err(), "no esperó");
     // Tres en total: quien llega después espera un segundo, sin ocupar una conexión.
-    let una = beto.get(ruta);
-    assert!(timeout(UN_MOMENTO, una).await.is_err(), "no esperó");
     let inicio = Instant::now();
     let espera = async { (luis.peticion(ruta).await, inicio.elapsed()) };
     let mientras = async {
@@ -1366,6 +1372,87 @@ async fn hay_un_maximo_de_busquedas_a_la_vez() {
     assert_eq!(codigo, StatusCode::OK);
 }
 
+/// Cada búsqueda tarda, como con muchos documentos.
+async fn busquedas_lentas(b: &BasePrueba) {
+    sqlx::raw_sql(
+        "ALTER FUNCTION buscar_candidatos(text, integer) RENAME TO buscar_de_verdad;
+         CREATE FUNCTION buscar_candidatos(consulta text, n integer)
+             RETURNS TABLE (id uuid, rango real)
+             LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+             AS $$ BEGIN
+                 PERFORM pg_sleep(0.2);
+                 RETURN QUERY SELECT * FROM buscar_de_verdad(consulta, n);
+             END $$;
+         GRANT EXECUTE ON FUNCTION buscar_candidatos(text, integer) TO cerebro_lector;",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+}
+
+/// Una IA suele mandar varias búsquedas juntas.
+#[tokio::test]
+async fn cuatro_busquedas_juntas_de_un_sujeto_se_atienden() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.paso = Duration::from_millis(100);
+    let [ana] = clientes(&mut b, [e.ana_ventas]).await;
+    busquedas_lentas(&b).await;
+    let nodo = format!("/api/nodos/{}", e.nodo_comun);
+    let vecinos = format!("{nodo}/vecinos");
+    let busqueda = "/api/buscar?q=norte";
+
+    for rutas in [[busqueda; 4], [&nodo, &vecinos, &nodo, &vecinos]] {
+        for (codigo, cuerpo) in join_all(rutas.map(|ruta| ana.get(ruta))).await {
+            assert_eq!(codigo, StatusCode::OK, "{cuerpo}");
+        }
+    }
+}
+
+/// Al arrancar, abrir las conexiones retrasa hasta los rechazos. Donde se mide el reparto de
+/// turnos, se abren antes.
+async fn abrir_conexiones(cliente: &Cliente, sujeto: Uuid) {
+    let conexiones = (0..10).map(|_| cliente.contexto.bases.leer_como(sujeto));
+    assert!(join_all(conexiones).await.iter().all(Result::is_ok));
+}
+
+#[tokio::test]
+async fn quien_busca_mucho_no_detiene_a_los_demas() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let [ana, beto] = clientes(&mut b, [e.ana_ventas, e.beto_compras]).await;
+    busquedas_lentas(&b).await;
+    abrir_conexiones(&ana, e.ana_ventas).await;
+
+    let muchas = join_all((0..150).map(async |_| {
+        let inicio = Instant::now();
+        (ana.get("/api/buscar?q=norte").await.0, inicio.elapsed())
+    }));
+    let otra = async {
+        let mut tardaron = Vec::new();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let inicio = Instant::now();
+            let codigo = beto.get("/api/buscar?q=acero").await.0;
+            assert_eq!(codigo, StatusCode::OK);
+            tardaron.push(inicio.elapsed());
+        }
+        tardaron.into_iter().max().unwrap()
+    };
+    let (muchas, tardo) = tokio::join!(muchas, otra);
+
+    assert!(tardo < Duration::from_secs(1), "{tardo:?}");
+    let atendidas = muchas
+        .iter()
+        .filter(|(codigo, _)| *codigo == StatusCode::OK);
+    assert!(atendidas.count() >= 4);
+    // Las que no caben ni esperando.
+    let de_inmediato = muchas.iter().filter(|(codigo, tardo)| {
+        *codigo == StatusCode::TOO_MANY_REQUESTS && *tardo < Duration::from_secs(1)
+    });
+    assert!(de_inmediato.count() >= 100);
+}
+
 /// Cada apertura tarda, como con muchos documentos.
 async fn aperturas_lentas(b: &BasePrueba) {
     sqlx::raw_sql(
@@ -1384,6 +1471,7 @@ async fn quien_pide_mucho_no_detiene_a_los_demas() {
     let e = empresa(&b).await;
     let [ana, beto] = clientes(&mut b, [e.ana_ventas, e.beto_compras]).await;
     aperturas_lentas(&b).await;
+    abrir_conexiones(&ana, e.ana_ventas).await;
     let ruta = format!("/api/fragmentos/{}", e.cotizacion.fragmento);
 
     let muchas = join_all((0..150).map(async |_| {

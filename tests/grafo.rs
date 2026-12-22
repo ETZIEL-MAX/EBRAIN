@@ -1383,22 +1383,18 @@ async fn subir_responde_en_pasos_de_tiempo() {
         .texto;
     let ana = Cliente { contexto: c, token };
 
-    let subir = async |texto: &'static str, codigo: StatusCode, pasos: u32| {
+    let subir = async |texto: &'static str, codigo: StatusCode| {
         let inicio = Instant::now();
         let obtenido = ana.post("/api/documentos?titulo=Nota", texto).await.0;
         assert_eq!(obtenido, codigo);
         let tardo = inicio.elapsed();
-        assert!(
-            (PASO * pasos..PASO * (pasos + 1)).contains(&tardo),
-            "{texto}: {tardo:?}"
-        );
+        assert!((PASO..PASO * 2).contains(&tardo), "{texto}: {tardo:?}");
     };
-    // Uno por lo que va al grafo, que se cuenta aparte, y otro por lo demás.
-    subir("[[dato:nuevo]]", StatusCode::CREATED, 2).await;
-    subir("[[dato:nuevo]] otra", StatusCode::CREATED, 2).await;
-    subir("sin nodos", StatusCode::CREATED, 1).await;
-    subir("[[dato:nuevo]]", StatusCode::OK, 1).await;
-    subir("", StatusCode::UNPROCESSABLE_ENTITY, 1).await;
+    subir("[[dato:nuevo]]", StatusCode::CREATED).await;
+    subir("[[dato:nuevo]] otra", StatusCode::CREATED).await;
+    subir("sin nodos", StatusCode::CREATED).await;
+    subir("[[dato:nuevo]]", StatusCode::OK).await;
+    subir("", StatusCode::UNPROCESSABLE_ENTITY).await;
 }
 
 /// Un turno que se soltara antes de la respuesta diría cuánto tardó de verdad. El de todos
@@ -1428,11 +1424,13 @@ async fn el_turno_de_subir_dura_hasta_la_respuesta() {
 
     for se_va in [false, true] {
         let inicio = Instant::now();
-        // La de Ana responde a los dos pasos, por su nodo; la de Beto, a uno.
+        // La de Ana responde a los dos pasos, por sus 400 nodos; la de Beto, a uno.
+        let renglon = |i| format!("a{i}@empresa.mx tiene su lugar en la lista {se_va}\n");
+        let nodos: String = (0..400).map(renglon).collect();
         let suben = async {
             let ambas = async {
                 tokio::join!(
-                    ana.post(ruta, format!("[[dato:nuevo]] {se_va}")),
+                    ana.post(ruta, nodos),
                     beto.post(ruta, format!("sin nodos {se_va}"))
                 )
             };
@@ -1468,41 +1466,187 @@ async fn el_turno_de_subir_dura_hasta_la_respuesta() {
     }
 }
 
-/// Crear muchos nodos tarda más que usar los que otra área ya tenía. Lo que se espera completa
-/// ese tiempo hasta uno que depende solo de la nota.
+/// Con este paso, guardar un nodo en el grafo dura 2 segundos y centésimas.
+const PASO_LENTO: Duration = Duration::from_secs(10);
+const UN_NODO: Duration = Duration::from_millis(2028);
+
+/// Si nadie tiene el turno para guardar en el grafo.
+async fn grafo_libre(b: &BasePrueba) -> bool {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(x'CE4EB4000003'::bigint)")
+        .fetch_one(&b.propietario)
+        .await
+        .unwrap()
+}
+
+/// Crear nodos tarda más que usar los que otra área ya tenía. Cuándo aparece la nota, y cuándo
+/// puede guardar la siguiente, dirían cuántos había.
 #[tokio::test]
-async fn subir_muchos_nodos_no_dice_cuantos_ya_habia() {
-    const PASO: Duration = Duration::from_secs(5);
+async fn la_nota_aparece_cuando_se_cumple_su_tiempo() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = Contexto {
-        paso: PASO,
-        ..b.contexto()
-    };
-    let lista = |clave: &str| -> String {
-        let renglon = |i| format!("{clave}{i}@empresa.mx tiene su lugar en la lista\n");
-        (0..1000).map(renglon).collect()
-    };
-    let subir = async |sujeto, texto: &str| {
-        let inicio = Instant::now();
-        let espera = subir(&c, sujeto, None, texto).await.espera;
-        (espera, inicio.elapsed())
+        paso: PASO_LENTO,
+        ..con_varias_escrituras(&b).await
     };
 
     for (sujeto, texto) in [
-        (e.beto_compras, lista("a")),
-        (e.ana_ventas, lista("a")),
-        (e.ana_ventas, lista("b")),
+        (e.beto_compras, "[[dato:x]] nuevo"),
+        (e.ana_ventas, "[[dato:x]] existente"),
     ] {
-        let (espera, tardo) = subir(sujeto, &texto).await;
-        // Tres pasos por los mil nodos. Lo que tardó de más es lo que no depende del grafo.
-        assert!(
-            espera < PASO * 3 && espera + tardo >= PASO * 3,
-            "{espera:?} {tardo:?}"
-        );
-        assert!(espera > PASO * 2, "{espera:?}");
+        let antes = cuantos(&b, "documentos").await;
+        let inicio = Instant::now();
+        let mira = async {
+            while grafo_libre(&b).await {
+                assert!(inicio.elapsed() < UN_NODO, "nunca lo ocupó");
+            }
+            while cuantos(&b, "documentos").await == antes {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let aparece = inicio.elapsed();
+            while !grafo_libre(&b).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            [aparece, inicio.elapsed()]
+        };
+        let (_, tiempos) = tokio::join!(subir(&c, sujeto, None, texto), mira);
+        for tiempo in tiempos {
+            // Con el disco ocupado puede ser después, pero nunca antes.
+            assert!(tiempo >= UN_NODO, "{texto}: {tiempos:?}");
+        }
     }
-    assert_eq!(subir(e.ana_ventas, "sin nodos").await.0, Duration::ZERO);
+    // Se cuenta desde que le toca: lo que esperó a otra subida no lo acorta.
+    let mut otra = b.propietario.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(x'CE4EB4000003'::bigint)")
+        .execute(&mut *otra)
+        .await
+        .unwrap();
+    let inicio = Instant::now();
+    let espera = UN_NODO / 3;
+    let suelta = async {
+        tokio::time::sleep(espera).await;
+        otra.rollback().await.unwrap();
+    };
+    tokio::join!(subir(&c, e.ana_ventas, None, "[[dato:x]] después"), suelta);
+    let tardo = inicio.elapsed();
+    assert!(tardo >= espera + UN_NODO, "{tardo:?}");
+    // Sin nodos no hay nada que ocultar. Varias, por si el disco detiene alguna.
+    let mut tardaron = Vec::new();
+    for i in 0..3 {
+        let inicio = Instant::now();
+        subir(&c, e.ana_ventas, None, &format!("nada {i}")).await;
+        tardaron.push(inicio.elapsed());
+    }
+    assert!(tardaron.iter().min() < Some(&UN_NODO), "{tardaron:?}");
+}
+
+/// Mientras se completa el tiempo no ha quedado nada guardado, y todo se suelta si algo pasa.
+#[tokio::test]
+async fn si_se_interrumpe_antes_de_su_tiempo_no_queda_nada() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = Contexto {
+        paso: PASO_LENTO,
+        ..con_varias_escrituras(&b).await
+    };
+    let admin = Administracion::conectar(&b.config).await.unwrap();
+    let ana = Cliente {
+        contexto: c.clone(),
+        token: admin
+            .crear_token(e.ana_ventas, 1, true)
+            .await
+            .unwrap()
+            .texto,
+    };
+    let guardado = async || {
+        let mut filas = Vec::new();
+        for tabla in [
+            "documentos",
+            "versiones",
+            "fragmentos",
+            "nodos",
+            "menciones",
+        ] {
+            filas.push(cuantos(&b, tabla).await);
+        }
+        filas
+    };
+    let antes = guardado().await;
+    let quedo_libre = async || {
+        let limpio = async {
+            while !grafo_libre(&b).await || c.bases.app.num_idle() < c.bases.app.size() as usize {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let un_segundo = Duration::from_secs(1);
+        tokio::time::timeout(un_segundo, limpio)
+            .await
+            .expect("algo siguió ocupado");
+        assert_eq!(guardado().await, antes);
+    };
+
+    // La tarea se corta, como cuando el programa falla o se apaga.
+    let (contexto, sujeto) = (c.clone(), e.ana_ventas);
+    let tarea = tokio::spawn(async move { subir(&contexto, sujeto, None, "[[dato:x]]").await });
+    tokio::time::sleep(UN_NODO / 2).await;
+    assert!(!grafo_libre(&b).await, "no esperó con el turno");
+    tarea.abort();
+    assert!(tarea.await.unwrap_err().is_cancelled());
+    quedo_libre().await;
+
+    // La base corta la conexión.
+    let corta = async {
+        tokio::time::sleep(UN_NODO / 2).await;
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks
+             WHERE locktype = 'advisory' AND granted AND objid = 3019898883
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .execute(&mut b.administrador().await)
+        .await
+        .unwrap();
+    };
+    let (respuesta, ()) = tokio::join!(ana.post("/api/documentos?titulo=N", "[[dato:x]]"), corta);
+    assert_eq!(respuesta.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(c.subidas.tomar(e.ana_ventas).await.is_some());
+    quedo_libre().await;
+}
+
+/// Las subidas que esperan ocupan conexiones, pero quedan para lo demás.
+#[tokio::test]
+async fn dos_subidas_en_espera_dejan_trabajar() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = Contexto {
+        paso: PASO_LENTO,
+        ..con_varias_escrituras(&b).await
+    };
+    let [ana, dueno] = [sesion(e.ana_ventas), sesion(e.dueno)];
+    let (pendiente, _) = por_revisar(&b, e.ana_ventas).await;
+
+    let suben = async {
+        tokio::join!(
+            subir(&c, e.luis_ventas, None, "[[dato:x]]"),
+            subir(&c, e.beto_compras, None, "[[dato:y]]")
+        )
+    };
+    let trabajan = async {
+        tokio::time::sleep(UN_NODO / 2).await;
+        assert!(!grafo_libre(&b).await, "no esperaron");
+        let inicio = Instant::now();
+        let (ventas, compras) = ([e.ventas], [e.compras]);
+        // De tres en tres, tantas como conexiones quedan.
+        let (a, b, d) = tokio::join!(
+            confirmar(&c, &ana, pendiente, &ventas),
+            cambiar_areas(&c, &dueno, e.plan.id, &compras),
+            a_papelera(&c, &dueno, e.sueldos.id),
+        );
+        a.and(b).and(d).unwrap();
+        restaurar(&c, &dueno, e.sueldos.id).await.unwrap();
+        inicio.elapsed()
+    };
+    let (_, tardaron) = tokio::join!(suben, trabajan);
+    // Si esperaran a que terminara la primera, tardarían más.
+    assert!(tardaron < UN_NODO / 2, "{tardaron:?}");
 }
 
 // Reparto

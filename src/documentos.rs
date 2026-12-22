@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::iter::once;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use serde::Serialize;
@@ -14,6 +14,7 @@ use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{PgConnection, Postgres};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::busqueda::tiene_codigo;
@@ -22,7 +23,7 @@ use crate::fragmentar::{Fragmento, fragmentar};
 use crate::grafo::{Extraccion, extraer_todo};
 use crate::nombres;
 use crate::originales::Guardado;
-use crate::paso::lo_que_falta;
+use crate::paso::hasta_el_paso;
 use crate::sesion::{ErrorSesion, Sesion};
 
 pub const TAMANO_MAXIMO: usize = 10 * 1024 * 1024;
@@ -45,18 +46,15 @@ pub struct Subida {
     /// Dice que la nota menciona más de lo que se conecta.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aviso: Option<&'static str>,
-    /// Lo que hay que esperar antes de responder, para no revelar cuánto de lo que menciona ya
-    /// estaba en el grafo.
-    #[serde(skip)]
-    pub espera: Duration,
 }
 
-/// Lo que pesa guardar cada cosa. Lo que puede existir ya o tener que crearse pesa más: 2,000
-/// nodos tardan unos 150 ms, y unos 30 más si son nuevos. Las menciones siempre se crean.
-const PESO_DE_NODO: usize = 5;
-const PESO_DE_CONEXION: usize = 2;
-/// Lo que se guarda en un paso, con el doble de margen.
-const PESO_POR_PASO: usize = 2000;
+/// Lo que dura guardar en el grafo con un paso de 100 ms, en microsegundos. Es más del doble de
+/// lo que suele tardar de verdad: 2,000 nodos, unos 140 ms si ya existían y 200 si son nuevos.
+/// Las menciones se crean siempre, y son lo que más tarda en una lista larga.
+const POR_NOTA: usize = 20_000;
+const POR_NODO: usize = 250;
+const POR_MENCION: usize = 30;
+const POR_CONEXION: usize = 40;
 
 const NO_CUPO_TODO: &str = "La nota menciona demasiadas cosas: algunas no se conectaron.";
 
@@ -167,7 +165,6 @@ pub async fn subir_texto(
             estado,
             repetido: true,
             aviso,
-            espera: Duration::ZERO,
         });
     }
     let nota = Nota {
@@ -177,33 +174,32 @@ pub async fn subir_texto(
         zona_horaria: &contexto.zona_horaria,
     };
     let (documento, fragmentos) = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
-    // Desde aquí el tiempo depende de lo que ya había en el grafo, así que se completa hasta uno
-    // que depende solo de la nota. Se mide aparte del resto, que quien sube puede alargar a su
-    // gusto para que la diferencia caiga en un borde.
-    let inicio = Instant::now();
-    conectar(&mut tx, documento, &fragmentos, &extracciones).await?;
+    let turno = conectar(&mut tx, documento, &fragmentos, &extracciones).await?;
     let estado = publicar(&mut tx, documento, area).await?;
+    if let Some(desde) = turno {
+        // Hasta aquí, lo que tardó depende de lo que ya había en el grafo. Al terminar la
+        // transacción aparece la nota y puede guardar quien espera el turno, así que se completa
+        // antes hasta un tiempo que depende solo de la nota.
+        hasta_el_paso(desde, tiempo_en_el_grafo(contexto.paso, &extracciones)).await;
+    }
     tx.commit().await?;
-    let espera = lo_que_falta(
-        inicio.elapsed(),
-        paso_del_grafo(contexto.paso, &extracciones),
-    );
     Ok(Subida {
         documento,
         estado,
         repetido: false,
         aviso,
-        espera,
     })
 }
 
-fn paso_del_grafo(paso: Duration, extracciones: &[Extraccion]) -> Duration {
+fn tiempo_en_el_grafo(paso: Duration, extracciones: &[Extraccion]) -> Duration {
     let menciones = || extracciones.iter().flat_map(|e| &e.nodos);
     let nodos: HashSet<_> = menciones().map(|nodo| &nodo.identificador).collect();
     let conexiones: usize = extracciones.iter().map(|e| e.conexiones.len()).sum();
-    let peso = nodos.len() * PESO_DE_NODO + conexiones * PESO_DE_CONEXION + menciones().count();
-    let pasos = peso.div_ceil(PESO_POR_PASO);
-    paso.saturating_mul(u32::try_from(pasos).unwrap_or(u32::MAX))
+    let micros = POR_NOTA
+        + nodos.len() * POR_NODO
+        + menciones().count() * POR_MENCION
+        + conexiones * POR_CONEXION;
+    paso.saturating_mul(u32::try_from(micros).unwrap_or(u32::MAX)) / 100_000
 }
 
 /// Cómo empiezan los archivos que no son texto aunque no tengan caracteres nulos.
@@ -336,13 +332,14 @@ async fn agregar(
 }
 
 /// Pasa al grafo lo que se sacó de cada fragmento. Va al final porque desde aquí hasta que esta
-/// termine esperan las demás subidas que agregan algo al grafo.
+/// termine esperan las demás subidas que agregan algo al grafo. Devuelve cuándo le tocó, si tenía
+/// algo que agregar.
 async fn conectar(
     tx: &mut PgConnection,
     documento: Uuid,
     fragmentos: &[Uuid],
     extracciones: &[Extraccion],
-) -> sqlx::Result<()> {
+) -> sqlx::Result<Option<Instant>> {
     let con_algo: Vec<Value> = fragmentos
         .iter()
         .zip(extracciones)
@@ -350,14 +347,17 @@ async fn conectar(
         .map(|(fragmento, extraccion)| extraccion.para_guardar(*fragmento))
         .collect();
     if con_algo.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    sqlx::query("SELECT guardar_extraccion($1, $2::jsonb)")
+    let lleva: f64 = sqlx::query_scalar("SELECT guardar_extraccion($1, $2::jsonb)")
         .bind(documento)
         .bind(Value::Array(con_algo).to_string())
-        .execute(tx)
+        .fetch_one(tx)
         .await?;
-    Ok(())
+    // El reloj de la base podría ajustarse a media consulta.
+    let lleva = Duration::try_from_secs_f64(lleva).unwrap_or_default();
+    let ahora = Instant::now();
+    Ok(Some(ahora.checked_sub(lleva).unwrap_or(ahora)))
 }
 
 /// Confirma lo recién subido si la base dice en qué área puede publicarlo esta persona.
@@ -467,24 +467,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn el_paso_del_grafo_depende_de_lo_que_trae_la_nota() {
-        const PASO: Duration = Duration::from_millis(100);
-        let pasos = |textos: &[String]| {
+    fn el_tiempo_en_el_grafo_depende_de_lo_que_trae_la_nota() {
+        let ms = |textos: &[String]| {
             let (extracciones, _) = extraer_todo(textos.iter().map(String::as_str));
-            paso_del_grafo(PASO, &extracciones).as_millis() / PASO.as_millis()
+            tiempo_en_el_grafo(Duration::from_millis(100), &extracciones).as_micros() as f64
+                / 1000.0
         };
         let parte = |desde: usize| -> String {
             (desde..desde + 50)
                 .map(|i| format!("[[dato:n{i}]] "))
                 .collect()
         };
-        assert_eq!(pasos(&["sin nodos".to_owned()]), 0);
-        assert_eq!(pasos(&["[[dato:uno]]".to_owned()]), 1);
+        assert_eq!(ms(&["[[dato:uno]]".to_owned()]), 20.28);
+        assert_eq!(ms(&["[[dato:uno|es|dato:dos]]".to_owned()]), 20.6);
         let distintos: Vec<String> = (0..40).map(|i| parte(i * 50)).collect();
-        assert_eq!(pasos(&distintos[..10]), 2);
-        assert_eq!(pasos(&distintos[..20]), 3);
-        assert_eq!(pasos(&distintos), 6);
+        assert_eq!(ms(&distintos[..10]), 160.0);
+        assert_eq!(ms(&distintos[..20]), 300.0);
+        assert_eq!(ms(&distintos), 580.0);
         // Repetir los mismos 50 nodos 20,000 veces no es traer 20,000 nodos.
-        assert_eq!(pasos(&vec![parte(0); 400]), 11);
+        assert_eq!(ms(&vec![parte(0); 400]), 632.5);
+        // Sin paso, como en casi todas las pruebas, no se espera.
+        let (extracciones, _) = extraer_todo(["[[dato:uno]]"]);
+        assert!(tiempo_en_el_grafo(Duration::ZERO, &extracciones).is_zero());
     }
 }
