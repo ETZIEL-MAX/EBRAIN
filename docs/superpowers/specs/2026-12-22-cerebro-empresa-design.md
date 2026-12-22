@@ -164,6 +164,17 @@ Todas son de solo lectura. La API ofrece lo mismo, además de subir archivos con
 
 **Límite de la etapa 1:** acceso por token, para clientes que permiten configurarlo, como Claude Code. ChatGPT y Claude web se conectan desde internet y normalmente necesitan OAuth y una dirección HTTPS pública; eso queda para la etapa 3.
 
+### Cada empresa elige su IA
+Decisión del usuario: la IA es opción de cada empresa y puede combinar las tres formas.
+
+| Forma | Quién llama a quién | Sirve para |
+|---|---|---|
+| **MCP** | La IA de la empresa consulta al cerebro | Preguntar y analizar |
+| **API externa** | El cerebro llama a un proveedor con la clave de la empresa | Leer texto libre y vigilante |
+| **Local** | El cerebro llama a un modelo en la empresa | Lo mismo, sin que los datos salgan |
+
+Con solo MCP, el cerebro no puede llamar a la IA por su cuenta: el texto libre se busca, pero no genera conexiones por IA, y el vigilante usa solo reglas o depende de que la empresa programe su propio agente.
+
 ## 10. Página web
 
 Entrar · Subir y ver estado · Por revisar · Buscar con fuentes · Explorar el grafo · Personas, áreas y tokens · Conexiones · Registro de consultas.
@@ -174,9 +185,23 @@ El grafo abre con un nodo y sus vecinos, no con todo a la vez. El chat dentro de
 
 Son **estimaciones de partida**. Se corrigen midiendo con archivos reales.
 
+### Memoria de Docker, sin IA local
+Metas para un negocio chico, de hasta unos 5,000 documentos (P):
+
+| Momento | Cerebro + PostgreSQL |
+|---|---|
+| En reposo | Menos de 500 MB |
+| Consultando | Cerca de 1 a 1.5 GB |
+| Procesando archivos con OCR | Hasta 2.5 GB, con tope configurado |
+
+Para lograrlo, el modelo de embeddings se carga al usarse y se descarga tras un rato sin uso, y los archivos se leen de uno en uno. Con esto bastaría una computadora de 4 GB dedicada al cerebro.
+
+### Computadora completa
+
 | Nivel | Para qué | Equipo |
 |---|---|---|
-| **Básico** | Cerebro sin modelo de lenguaje local | 4 núcleos, 8 GB de RAM, SSD de 100 GB; sin tarjeta gráfica |
+| **Chico** | Hasta unos 5,000 documentos, sin modelo de lenguaje local | 2 a 4 núcleos, 4 GB de RAM, SSD de 50 GB |
+| **Básico** | Hasta unos 50,000 documentos, sin modelo de lenguaje local | 4 núcleos, 8 GB de RAM, SSD de 100 GB; sin tarjeta gráfica |
 | **Todo local** | Agrega un modelo de 9 a 12 mil millones de parámetros (unos 8 GB) | 8 núcleos, 32 GB de RAM, gráfica de 12 a 16 GB, SSD de 500 GB |
 | **Local avanzado** | Modelo de 26 a 35 mil millones (19 a 22 GB), para el vigilante | 12 núcleos, 64 GB de RAM, gráfica de 24 a 32 GB, SSD de 1 TB |
 
@@ -191,7 +216,7 @@ Metas iniciales (P), con unas 30 preguntas reales de la empresa piloto:
 - Al menos 85 % correctas, y todas con fuente o con «no lo encontré».
 - Al menos 80 % menos tokens que dar los documentos completos, sin perder aciertos.
 - **Cero filtraciones** en pruebas automáticas que intentan leer un área ajena por cada herramienta, la API, la web y directamente en la base.
-- Memoria y tiempos medidos en un equipo del nivel básico.
+- Memoria de Docker dentro de las metas de la sección 11, medida en los niveles chico y básico.
 - Un respaldo restaurado con éxito en una instalación limpia.
 
 El piloto usa ventas y compras. Nóminas se prueba con datos inventados hasta la etapa 3.
