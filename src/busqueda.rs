@@ -65,6 +65,7 @@ pub enum ErrorBusqueda {
     Sesion(ErrorSesion),
     ConsultaLarga,
     MuchasPalabras,
+    MuchasAlternativas,
     /// Ese sujeto, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
     MuchasBusquedas,
     /// La base no terminó a tiempo.
@@ -84,8 +85,10 @@ impl From<sqlx::Error> for ErrorBusqueda {
             // `query_canceled`: pasó del límite que pone `leer_como`.
             Self::Tardanza
         } else if tiene_codigo(&error, "CB001") {
-            // Lo pone `interpretar_consulta`.
+            // Este y el siguiente los pone `interpretar_consulta`.
             Self::MuchasPalabras
+        } else if tiene_codigo(&error, "CB002") {
+            Self::MuchasAlternativas
         } else {
             Self::Base(error)
         }

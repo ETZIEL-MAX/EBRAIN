@@ -103,6 +103,9 @@ impl From<ErrorBusqueda> for ErrorApi {
             ErrorBusqueda::MuchasPalabras => Self::NoValido(
                 "Busca como máximo 16 palabras distintas, sin contar las comunes como «de» o «la».",
             ),
+            ErrorBusqueda::MuchasAlternativas => {
+                Self::NoValido("Busca como máximo 8 alternativas distintas separadas con «OR».")
+            }
             ErrorBusqueda::MuchasBusquedas => Self::MuchasBusquedas,
             ErrorBusqueda::Tardanza => Self::BusquedaLenta,
             ErrorBusqueda::Base(causa) => Self::base_caida("Una búsqueda", &causa),

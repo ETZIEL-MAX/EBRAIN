@@ -110,8 +110,12 @@ async fn fijar_sujeto(tx: &mut Transaction<'_, Postgres>, sujeto: Uuid) -> sqlx:
 }
 
 pub(crate) async fn reserva(config: &Config, usuario: Usuario) -> anyhow::Result<PgPool> {
+    let conexiones = match usuario {
+        Usuario::Lector => config.conexiones_de_lectura,
+        _ => config.conexiones_por_reserva,
+    };
     PgPoolOptions::new()
-        .max_connections(config.conexiones_por_reserva)
+        .max_connections(conexiones)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(config.conexion(usuario)?)
         .await

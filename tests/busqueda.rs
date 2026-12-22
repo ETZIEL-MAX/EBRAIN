@@ -11,6 +11,7 @@ use axum::response::Response;
 use cerebro::administracion::Administracion;
 use cerebro::api;
 use cerebro::busqueda::{ErrorBusqueda, Ficha, abrir_fragmento, buscar, tokens_aprox};
+use cerebro::config::Config;
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::documentos::{a_papelera, subir_texto};
@@ -505,7 +506,7 @@ async fn comparar_trabajo(notas: i32, ordenes: &'static str) {
     sqlx::query(ordenes).execute(&b.propietario).await.unwrap();
     let mut admin = b.administrador().await;
     let mut config = b.config.clone();
-    config.conexiones_por_reserva = 1;
+    config.conexiones_de_lectura = 1;
     let c = Contexto::nuevo(Bases::conectar(&config).await.unwrap(), &config);
     // Las primeras veces, PostgreSQL además prepara los planes.
     for _ in 0..10 {
@@ -551,7 +552,7 @@ async fn abrir_lo_ajeno_cuesta_lo_mismo_que_lo_inexistente() {
     .await
     .unwrap();
     let mut config = b.config.clone();
-    config.conexiones_por_reserva = 1;
+    config.conexiones_de_lectura = 1;
     let c = Contexto::nuevo(Bases::conectar(&config).await.unwrap(), &config);
     let mut trabajos = Vec::new();
 
@@ -899,17 +900,17 @@ async fn hasta_16_palabras_distintas() {
 
     // Repetir no cuenta, tampoco en plural o con mayúsculas. «De», «la» y otras así, tampoco.
     for consulta in [
-        palabras(16, " OR "),
+        palabras(16, " ").replace("zafiro x1", "zafiro OR x1"),
         "zafiro ".repeat(60),
         "zafiro ZAFIRO OR Zafiros ".repeat(20),
-        palabras(16, " OR ") + " OR de OR la OR el OR que OR en OR zafiros",
+        format!("zafiro OR {} de la el que en OR zafiros", palabras(16, " ")),
         frase.to_owned(),
     ] {
         let encontrados = titulos(&c, e.ana_ventas, &consulta).await;
         assert_eq!(encontrados, ["Nota"], "{consulta}");
     }
     for consulta in [
-        palabras(17, " OR "),
+        format!("zafiro OR {}", palabras(17, " ")),
         palabras(17, " "),
         // Sin espacios también son varias.
         palabras(17, ","),
@@ -929,6 +930,42 @@ async fn hasta_16_palabras_distintas() {
     }
 }
 
+#[tokio::test]
+async fn hasta_8_alternativas_distintas() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    nota(&c, e.ana_ventas, "Nota", "zafiro").await;
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let ocho = "zafiro OR x1 OR x2 OR x3 OR x4 OR x5 OR x6 OR x7";
+
+    // No cuentan las repetidas, aunque cambie el orden o el plural, ni las que no buscan nada.
+    for consulta in [
+        ocho.to_owned(),
+        format!("{ocho} OR Zafiros OR x7 OR ZAFIRO"),
+        format!("{ocho} OR de OR la OR -x9 OR ... OR"),
+        "zafiro x1 OR x1 zafiros OR ".repeat(10) + ocho.rsplit_once(" OR ").unwrap().0,
+    ] {
+        let encontrados = titulos(&c, e.ana_ventas, &consulta).await;
+        assert_eq!(encontrados, ["Nota"], "{consulta}");
+    }
+    for consulta in [
+        format!("{ocho} OR x8"),
+        format!("{ocho} OR x7 -x6"),
+        format!("{ocho} OR x6 x7"),
+    ] {
+        let consulta = consulta.replace(' ', "+");
+        assert_eq!(
+            ana.get(&format!("/api/buscar?q={consulta}")).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"error":"Busca como máximo 8 alternativas distintas separadas con «OR»."}"#
+                    .to_owned()
+            )
+        );
+    }
+}
+
 /// Con cada alternativa de varias palabras, señalarlas podía costar el doble.
 #[tokio::test]
 async fn muchas_alternativas_no_agotan_la_base() {
@@ -937,10 +974,8 @@ async fn muchas_alternativas_no_agotan_la_base() {
     let c = b.contexto();
     let palabras = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"];
     nota(&c, e.ana_ventas, "Nota", &palabras.join(" ")).await;
-    let mut alternativas = Vec::new();
-    for (i, una) in palabras.iter().enumerate() {
-        alternativas.extend(palabras[i + 1..].iter().map(|otra| format!("{una} {otra}")));
-    }
+    let alternativas: Vec<String> = palabras.windows(2).map(|dos| dos.join(" ")).collect();
+    assert_eq!(alternativas.len(), 8);
 
     let fichas = encontrar(&c, e.ana_ventas, &alternativas.join(" OR ")).await;
 
@@ -1136,7 +1171,7 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
     b.config.paso = PASO;
-    b.config.conexiones_por_reserva = 1;
+    b.config.conexiones_de_lectura = 1;
     b.bases = Bases::conectar(&b.config).await.unwrap();
     let ana = Cliente::nuevo(&b, e.ana_ventas).await;
     let abrir = |id: Uuid| format!("/api/fragmentos/{id}");
@@ -1173,8 +1208,11 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
 
 /// Contextos y clientes que comparten turnos, con las conexiones del servidor de verdad.
 async fn clientes<const N: usize>(b: &mut BasePrueba, sujetos: [Uuid; N]) -> [Cliente; N] {
-    b.config.conexiones_por_reserva = 5;
+    let servidor = Config::desde_variables(|_| None).unwrap();
+    b.config.conexiones_de_lectura = servidor.conexiones_de_lectura;
     b.bases = Bases::conectar(&b.config).await.unwrap();
+    let maximas = b.bases.lector.options().get_max_connections();
+    assert_eq!(maximas, 10);
     let contexto = b.contexto();
     let mut clientes = Vec::new();
     for sujeto in sujetos {

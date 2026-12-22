@@ -70,6 +70,9 @@ pub struct Config {
     /// Las lecturas responden en múltiplos de este tiempo. Con cero, lo que tardan podría
     /// revelar lo que no se puede ver: solo para pruebas.
     pub paso: Duration,
+    /// Conexiones a la base para leer. Las usa toda petición, para validar su token.
+    pub conexiones_de_lectura: u32,
+    /// Conexiones de cada uno de los demás usuarios de base.
     pub conexiones_por_reserva: u32,
     claves: HashMap<Usuario, String>,
 }
@@ -104,6 +107,7 @@ impl Config {
             paso: Duration::from_millis(
                 interpretar::<u16>("CEREBRO_PASO_MS", &texto("CEREBRO_PASO_MS", "100"))?.into(),
             ),
+            conexiones_de_lectura: 10,
             conexiones_por_reserva: 5,
             claves: Usuario::TODOS
                 .into_iter()
@@ -175,6 +179,8 @@ mod tests {
         assert_eq!(config.zona_horaria, "America/Mexico_City");
         assert_eq!(config.conexiones_maximas.get(), 256);
         assert_eq!(config.paso, Duration::from_millis(100));
+        assert_eq!(config.conexiones_de_lectura, 10);
+        assert_eq!(config.conexiones_por_reserva, 5);
     }
 
     #[test]

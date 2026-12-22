@@ -872,6 +872,7 @@ async fn las_funciones_con_permisos_de_su_dueno_estan_acotadas() {
 /// Reservas de una sola conexión, para que cada transacción reutilice la anterior.
 async fn bases_de_una_conexion(b: &BasePrueba) -> Bases {
     let mut config = b.config.clone();
+    config.conexiones_de_lectura = 1;
     config.conexiones_por_reserva = 1;
     Bases::conectar(&config).await.unwrap()
 }

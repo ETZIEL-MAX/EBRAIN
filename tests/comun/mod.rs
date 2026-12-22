@@ -162,6 +162,7 @@ fn config_de(base: &str) -> Config {
     })
     .unwrap();
     config.base = base.to_owned();
+    config.conexiones_de_lectura = 2;
     config.conexiones_por_reserva = 2;
     config.paso = Duration::ZERO;
     config
