@@ -1,5 +1,6 @@
 //! Los archivos tal como llegaron, guardados por su huella y no por el nombre que traían.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -45,7 +46,8 @@ impl Originales {
         borrar_abandonados(&self.carpeta)?;
         for grupo in fs::read_dir(&self.carpeta)? {
             let grupo = grupo?;
-            if grupo.file_type()?.is_dir() {
+            // Las demás no son nuestras, y puede que ni se dejen leer.
+            if es_grupo(&grupo.file_name()) && grupo.file_type()?.is_dir() {
                 borrar_abandonados(&grupo.path())?;
             }
         }
@@ -104,6 +106,12 @@ fn crear_archivo(ruta: &Path) -> io::Result<File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opciones, 0o600);
     opciones.open(ruta)
+}
+
+/// Las carpetas donde van los originales se llaman como el principio de su huella.
+fn es_grupo(nombre: &OsStr) -> bool {
+    let nombre = nombre.as_encoded_bytes();
+    nombre.len() == 2 && nombre.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// Solo toca archivos con nombre de temporal. Los de menos de un día pueden estar en uso.
@@ -297,5 +305,30 @@ mod tests {
 
         assert!(!viejo.exists() && !suelto.exists());
         assert!(reciente.exists() && ajeno.exists() && original.exists());
+    }
+
+    /// Si «originales» es un disco aparte, Linux pone ahí «lost+found», que no se puede leer.
+    #[test]
+    fn preparar_no_entra_en_carpetas_ajenas() {
+        let datos = Carpeta::crear();
+        let originales = Originales::en(&datos.0);
+        let hace_dos_dias = std::time::SystemTime::now() - 2 * ABANDONADO;
+        let mut dentro = Vec::new();
+        for nombre in ["lost+found", "b", "b2b", "zz", "ñ"] {
+            let carpeta = originales.carpeta().join(nombre);
+            crear_carpeta(&carpeta).unwrap();
+            let archivo = carpeta.join(format!(".{}", Uuid::new_v4()));
+            File::create(&archivo)
+                .unwrap()
+                .set_modified(hace_dos_dias)
+                .unwrap();
+            dentro.push(archivo);
+        }
+
+        originales.preparar().unwrap();
+
+        for archivo in dentro {
+            assert!(archivo.exists(), "entró en {}", archivo.display());
+        }
     }
 }

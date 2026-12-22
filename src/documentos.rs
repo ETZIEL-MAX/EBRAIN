@@ -157,18 +157,19 @@ const NO_SON_TEXTO: [&[u8]; 10] = [
     b"Rar!\x1a\x07",
 ];
 
-/// `None` si no parece texto. Lo es si trae la marca de UTF-8 o UTF-16, si es UTF-8 válido
-/// o, en otro caso, se toma como Windows-1252.
+/// `None` si no parece texto. Lo es si trae la marca de UTF-16, si es UTF-8 válido o, en
+/// otro caso, se toma como Windows-1252, aunque traiga la marca de UTF-8.
 fn leer_texto(bytes: &[u8]) -> Option<String> {
     if NO_SON_TEXTO.iter().any(|inicio| bytes.starts_with(inicio)) {
         return None;
     }
-    let (codificacion, marca) = Encoding::for_bom(bytes).unwrap_or_else(|| {
-        let es_utf8 = str::from_utf8(bytes).is_ok();
-        (if es_utf8 { UTF_8 } else { WINDOWS_1252 }, 0)
-    });
+    let (mut codificacion, marca) = Encoding::for_bom(bytes).unwrap_or((UTF_8, 0));
     // La marca no es parte del texto.
-    let (texto, _) = codificacion.decode_without_bom_handling(&bytes[marca..]);
+    let contenido = &bytes[marca..];
+    if codificacion == UTF_8 && str::from_utf8(contenido).is_err() {
+        codificacion = WINDOWS_1252;
+    }
+    let (texto, _) = codificacion.decode_without_bom_handling(contenido);
     // Un texto no tiene caracteres nulos, y PostgreSQL tampoco los admite.
     (!texto.contains('\0')).then(|| texto.into_owned())
 }

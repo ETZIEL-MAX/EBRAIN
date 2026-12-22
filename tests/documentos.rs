@@ -516,6 +516,11 @@ async fn el_texto_conserva_sus_acentos() {
         texto_de(&b, subir(b"\xef\xbb\xbfn\xc3\xb3mina").await).await,
         "nómina"
     );
+    // Con esa marca, pero guardado después por un programa antiguo.
+    assert_eq!(
+        texto_de(&b, subir(b"\xef\xbb\xbfa\xf1o: n\xf3mina").await).await,
+        "año: nómina"
+    );
     // Cinco valores no son nada en Windows-1252; se conservan como caracteres de control.
     assert_eq!(
         texto_de(&b, subir(b"\xf1\x81\x8d\x8f\x90\x9d").await).await,
