@@ -246,7 +246,21 @@ Todas son de solo lectura; la única excepción será la de agregar al contexto 
 
 **Búsqueda proactiva del dueño:** el dueño conecta la IA que elija y esta revisa pagos duplicados, alzas de precio por proveedor, cargos recurrentes sin uso, facturas vencidas y gastos fuera de lo normal. Cada hallazgo lleva monto, prueba y qué revisar; es una sospecha hasta que una persona la confirme. Si la IA es externa, no recibe las áreas «solo IA local».
 
-**Límite de la etapa 1:** acceso por token, para clientes que permiten configurarlo, como Claude Code. ChatGPT y Claude web se conectan desde internet y normalmente necesitan OAuth y una dirección HTTPS pública; eso queda para la etapa 3.
+**Agentes proactivos que se conectan:** Claude Duet y Muse, de Meta (elegidos por el usuario). Trabajan en la nube de su proveedor, así que cuentan como IA externas y necesitan llegar al cerebro por internet.
+
+**Cómo entra cada IA** (documentación de Anthropic consultada el 22 de diciembre de 2026; lo de Muse viene de terceros y falta confirmarlo):
+
+| IA | Qué necesita | Cuándo |
+|---|---|---|
+| Claude Code en la misma red | Token | Etapa 1 |
+| Claude (web, escritorio y Cowork) | Dirección HTTPS pública y token en `Authorization`; no exige OAuth | Etapa 1, bloque 5 |
+| Claude Duet | Lo mismo: usa los conectores que la cuenta ya tiene en Claude. Falta probar uno propio en una conversación y en una tarea programada | Etapa 1, bloque 5 |
+| Muse, de Meta | Sin confirmar: conector propio sobre la API, o MCP enviado a revisión de Meta | Etapa 2 |
+| ChatGPT | Por confirmar; se prevé OAuth | Etapa 3 |
+
+- En planes de equipo de Claude, una llave fija es la misma para todos los que usan el conector: el cerebro no sabría quién pregunta. Ahí la llave se liga solo a áreas comunes, y el contexto por persona necesita OAuth.
+- El cerebro sigue cerrado al exterior por defecto. Publicarlo es decisión de cada empresa: solo `/mcp`, por un proxy o túnel con HTTPS, con llaves que vencen y límite de peticiones. La página web y la administración no se publican.
+- Si un agente no puede revisar por su cuenta, el vigilante de la etapa 2 cubre esa parte.
 
 ### Encontrar lo más probable, rápido
 
