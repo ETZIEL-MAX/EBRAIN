@@ -184,7 +184,7 @@ El token es `crb_` más 32 bytes aleatorios en base64url. Se guarda su SHA-256 y
 
 **Interfaces:**
 - Consumes: `Sesion`, `escribir_como`.
-- Produces: `subir_texto(&Contexto, &Sesion, titulo: &str, bytes: &[u8], area: Option<Uuid>) -> Result<Subida, ErrorSubida>`; `Subida { documento: Uuid, estado: Estado, repetido: bool }`; `confirmar(&Contexto, &Sesion, doc: Uuid, areas: &[Uuid])`, `cambiar_areas` (igual), `a_papelera` y `restaurar(&Contexto, &Sesion, doc: Uuid) -> Result<(), ErrorAccion>`; `fragmentar(&str) -> Vec<Fragmento { orden, ubicacion, texto }>`, de hasta 2,400 caracteres, cortando en párrafos y luego en oraciones; `Originales::guardar(&self, &[u8]) -> Result<Guardado { huella, ruta_relativa }>`. `Contexto { bases: Bases, originales: Originales }` pasa a ser el estado de `api::rutas`.
+- Produces: `subir_texto(&Contexto, &Sesion, titulo: &str, bytes: &[u8], area: Option<Uuid>) -> Result<Subida, ErrorSubida>`; `Subida { documento: Uuid, estado: Estado, repetido: bool }`; `confirmar(&Contexto, &Sesion, doc: Uuid, areas: &[Uuid])`, `cambiar_areas` (igual), `a_papelera` y `restaurar(&Contexto, &Sesion, doc: Uuid) -> Result<(), ErrorAccion>`; `fragmentar(&str) -> Vec<Fragmento { orden, ubicacion, texto }>`, de hasta 2,000 caracteres, cortando en párrafos y luego en oraciones; `Originales::guardar(&self, &[u8]) -> Result<Guardado { huella, ruta_relativa }>`. `Contexto { bases: Bases, originales: Originales }` pasa a ser el estado de `api::rutas`.
 - Rutas: `POST /api/documentos`; `POST /api/documentos/{id}/confirmar`, `/areas`, `/papelera`, `/restaurar`.
 
 **Reglas.** Los cambios de estado y área son funciones SQL `SECURITY DEFINER` concedidas solo a `cerebro_app`. Toman el sujeto de `sujeto_actual()`, bloquean con `FOR UPDATE` y validan el estado previo:
@@ -245,7 +245,7 @@ assert!(matches!(subir(b"  \n").await, Err(ErrorSubida::Vacio)));
 
 **Interfaces:**
 - Consumes: `leer_sesion`, `fragmentar`, `Contexto`.
-- Produces: `extraer(&str) -> Extraccion { nodos: Vec<NodoNuevo>, conexiones: Vec<ConexionNueva> }`; `ver_ficha(&Contexto, &Sesion, nodo: Uuid) -> Result<Option<FichaNodo>>`; `vecinos(&Contexto, &Sesion, nodo: Uuid, tipo: Option<&str>) -> Result<Vec<Vecino>>`, hasta 20; `Vecino { nodo, nombre, tipo_nodo, conexion, pruebas: Vec<Uuid> }`. `buscar` agrega a cada ficha `nodos: Vec<Uuid>`, hasta 5 visibles.
+- Produces: `extraer(&str) -> Extraccion { nodos: Vec<NodoNuevo>, conexiones: Vec<ConexionNueva> }`; `ver_ficha(&Contexto, &Sesion, nodo: Uuid) -> Result<Option<FichaNodo>>`; `vecinos(&Contexto, &Sesion, nodo: Uuid, tipo: Option<&str>) -> Result<Vec<Vecino>>`, hasta 20; `Vecino { nodo, nombre, tipo_nodo, conexion, pruebas: Vec<Uuid> }`. `buscar` pasa a devolver `Resultado { fichas: Vec<Ficha>, nodos: Vec<NodoBreve { id, nombre, tipo }> }`: hasta 5 nodos visibles, los más mencionados en esas fichas, una sola vez por respuesta para gastar menos tokens.
 - Rutas: `GET /api/nodos/{id}`, `GET /api/nodos/{id}/vecinos`.
 
 Solo se extrae por reglas: RFC, correo y enlaces `[[tipo:Nombre]]` o `[[tipo:Nombre|relación|tipo:Nombre]]`. Tipos de nodo: `entidad`, `producto`, `empleado`, `proyecto`, `dato`. `cliente`, `proveedor` y `empresa` se guardan como `entidad`, porque un mismo RFC puede ser ambas cosas. Identificadores: (`rfc`, valor), (`correo`, valor) y, para enlaces, (`nombre`, `tipo:nombre sin acentos en minúsculas`). No se unen nodos automáticamente en este bloque.
