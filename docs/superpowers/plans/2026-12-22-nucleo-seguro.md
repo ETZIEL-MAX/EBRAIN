@@ -24,6 +24,8 @@ Cada bloque tiene su propio plan y termina en algo que funciona.
 
 ## Global Constraints
 
+- **Ubuntu 24.04 es la plataforma principal**; Windows también debe funcionar. Las pruebas pasan en ambos y la imagen de Docker es Linux. Nada de rutas fijas ni comandos de un solo sistema dentro del programa; los `.sh` y `.sql` usan saltos de línea LF (`.gitattributes`).
+- Puertos en la computadora: 8090 para el cerebro y 5433 para PostgreSQL. El 8080 y el 6379 ya están ocupados por otro proyecto que no se debe tocar.
 - Todo vive en `CEREBRO/`. Las rutas de este plan parten de ahí.
 - Commits directos a la rama actual, sin ramas ni worktrees: `Cambio pedido por el usuario: ...`, solo con los archivos de la tarea. Nunca se versiona `.env`.
 - Solo dependencias con licencia permisiva; lo comprueba `cargo deny check licenses`. Se usa la última versión estable, fijada en `Cargo.lock`.
@@ -46,7 +48,7 @@ Cada bloque tiene su propio plan y termina en algo que funciona.
 
 | Archivo | Responsabilidad |
 |---|---|
-| `Cargo.toml`, `deny.toml`, `Dockerfile`, `docker-compose.yml`, `.env.example`, `.gitignore` | Construcción e instalación |
+| `Cargo.toml`, `deny.toml`, `Dockerfile`, `docker-compose.yml`, `.env.example`, `.gitignore`, `.gitattributes` | Construcción e instalación |
 | `migrations/0001_tablas.sql` | Tablas e índices |
 | `migrations/0002_permisos.sql` | Usuarios de base, funciones y políticas RLS |
 | `src/config.rs`, `src/db.rs` | Variables de entorno; conexiones y transacciones con sujeto |
@@ -254,7 +256,7 @@ assert_eq!(herramientas(&c).await, ["abrir_fragmento", "buscar", "vecinos", "ver
 
 **Interfaces:**
 - Consumes: todo lo anterior.
-- Produces: `docker compose up -d` deja funcionando el cerebro en `127.0.0.1:8080`.
+- Produces: `docker compose up -d` deja funcionando el cerebro en `127.0.0.1:8090`.
 
 - [ ] **Step 1: Escribir las pruebas de ataque.** Se siembra la palabra `SECRETO-NOMINA` en título, texto, nodo y conexión de nóminas.
   - `secreto_no_aparece`: con `ana_ventas`, `beto_compras` e `ia_ventas`, se llama cada ruta y cada herramienta, incluso con los ids reales; ninguna respuesta la contiene.
@@ -263,7 +265,7 @@ assert_eq!(herramientas(&c).await, ["abrir_fragmento", "buscar", "vecinos", "ver
 - [ ] **Step 2: Ejecutar.** Run: `cargo test --test ataques`. Expected: pasan. Si alguna falla, se corrige en el archivo responsable, nunca en la prueba.
 - [ ] **Step 3: Comprobar que las pruebas detectan fallas.** Desactivar RLS en `fragmentos` en una base temporal y confirmar que `secreto_no_aparece` falla; restaurar.
 - [ ] **Step 4: Empaquetar y medir.** Dockerfile en dos fases, con usuario sin privilegios. `scripts/medir.sh` toma la memoria de ambos servicios con `docker stats --no-stream` tras 30 segundos en reposo. Run: `docker compose up -d --build --wait && bash scripts/medir.sh`. Expected: total menor de 500 MB.
-- [ ] **Step 5: Probar con una IA real.** Conectar Claude Code a `http://127.0.0.1:8080/mcp` con un token de ventas y la empresa inventada; preguntar por una cotización y por un sueldo. Expected: la primera responde con fuente; la segunda, que no lo encontró.
+- [ ] **Step 5: Probar con una IA real.** Conectar Claude Code a `http://127.0.0.1:8090/mcp` con un token de ventas y la empresa inventada; preguntar por una cotización y por un sueldo. Expected: la primera responde con fuente; la segunda, que no lo encontró.
 - [ ] **Step 6: Escribir `README.md`:** instalar, crear dueño y tokens, conectar una IA, respaldar y restaurar.
 - [ ] **Step 7: Verificar todo.** Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo deny check licenses`. Expected: todo pasa.
 - [ ] **Step 8: Commit** `Cambio pedido por el usuario: pruebas de ataque e instalación con Docker`

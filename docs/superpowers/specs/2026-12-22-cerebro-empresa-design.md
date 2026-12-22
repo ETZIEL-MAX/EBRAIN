@@ -13,7 +13,8 @@ La meta es que una IA proactiva encuentre **problemas que la empresa no sabía q
 - Se instala en la empresa (self-hosted) y puede funcionar sin que ningún dato salga de ahí.
 - Gasta pocos recursos y pocos tokens.
 - Cada persona y cada IA ve solo lo que le toca.
-- Los archivos entran a mano o de forma automática.
+- Los archivos entran a mano o de forma automática, y **se acepta cualquier tipo de archivo**.
+- Funciona en Linux, con Ubuntu 24.04 como sistema principal, y también en Windows.
 - Cualquier IA se conecta por MCP o por API, con skills que le enseñan a usarlo.
 
 ### Fuera de alcance
@@ -131,6 +132,8 @@ Todo llega al **mismo cerebro central**; los subcerebros salen de él como vista
 | Excel y CSV | Tablas consultables, con hoja y fila |
 | Factura XML (CFDI) (P) | Lectura por reglas: RFC, conceptos, importes |
 | Base SQL | Conexión en vivo; ver sección 6 |
+
+**Ningún tipo de archivo se rechaza.** Si el cerebro no sabe leerlo, guarda el original y lo hace localizable por nombre, tipo, fecha, área y quien lo subió; cuando se agregue un lector para ese formato, se procesa sin volver a subirlo. Los comprimidos se abren con límite de tamaño y de niveles. Ningún archivo subido se ejecuta, y siempre se descarga como adjunto. El tamaño máximo lo configura cada empresa.
 
 Si un archivo falla, aparece en la web con el motivo y un botón para reintentar. El OCR con baja confianza se marca como dudoso.
 
