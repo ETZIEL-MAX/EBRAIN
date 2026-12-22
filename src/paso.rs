@@ -17,6 +17,11 @@ pub async fn a_paso<T>(paso: Duration, lectura: impl Future<Output = T>) -> T {
     resultado
 }
 
+/// Lo que falta para el siguiente múltiplo de `paso`.
+pub fn lo_que_falta(transcurrido: Duration, paso: Duration) -> Duration {
+    al_siguiente(transcurrido, paso).saturating_sub(transcurrido)
+}
+
 fn al_siguiente(transcurrido: Duration, paso: Duration) -> Duration {
     if paso.is_zero() {
         return Duration::ZERO;

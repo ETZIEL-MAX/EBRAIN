@@ -5,18 +5,22 @@ mod comun;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use cerebro::administracion::Administracion;
 use cerebro::busqueda::{buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
-use cerebro::documentos::{ErrorSubida, Subida, a_papelera, cambiar_areas, confirmar, subir_texto};
+use cerebro::documentos::{
+    ErrorSubida, Subida, a_papelera, cambiar_areas, confirmar, restaurar, subir_texto,
+};
 use cerebro::grafo::{ErrorGrafo, FichaNodo, Sentido, Vecinos, vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
+use cerebro::turnos::Lectura;
 use comun::{
-    BasePrueba, Cliente, Empresa, base_de_prueba, contar_trabajo, dar_tokens, fragmento_de, ia,
-    sesion,
+    BasePrueba, Cliente, Empresa, base_de_prueba, clientes, contar_trabajo, dar_tokens,
+    fragmento_de, ia, persona, sesion,
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -471,7 +475,6 @@ async fn un_nodo_ajeno_cuesta_lo_mismo_que_uno_inexistente() {
     }
 }
 
-/// La ficha y los vecinos de un nodo que no ve.
 /// Lo ajeno tampoco debe notarse en un nodo conocido.
 #[tokio::test]
 async fn lo_ajeno_no_agrega_trabajo_a_un_nodo_conocido() {
@@ -529,6 +532,7 @@ async fn lo_ajeno_no_agrega_trabajo_a_un_nodo_conocido() {
     }
 }
 
+/// La ficha y los vecinos de un nodo que no ve.
 async fn pedir_ambas(c: &Contexto, sujeto: Uuid, nodo: Uuid) {
     assert_eq!(ficha(c, sujeto, nodo).await, None);
     let vecinos = vecinos(c, &sesion(sujeto), nodo, None).await.unwrap();
@@ -883,6 +887,13 @@ async fn si_algo_no_cabe_se_avisa() {
     let pasado = subir(&c, e.ana_ventas, None, &enlaces(51)).await;
     let aviso = pasado.aviso.expect("no avisó");
     assert!(aviso.chars().count() <= 100, "{aviso}");
+    // Quien la vuelve a subir también se entera.
+    let repetida = subir(&c, e.ana_ventas, None, &enlaces(51)).await;
+    assert_eq!((repetida.repetido, repetida.aviso), (true, Some(aviso)));
+    assert_eq!(
+        subir(&c, e.ana_ventas, None, &enlaces(50)).await.aviso,
+        None
+    );
     let menciones: i64 =
         sqlx::query_scalar("SELECT count(*) FROM menciones WHERE documento_id = $1")
             .bind(pasado.documento)
@@ -946,6 +957,69 @@ async fn dos_subidas_con_los_mismos_nodos_al_reves() {
     assert_eq!(cuantos(&b, "nodo_identificadores").await, 6000);
     assert_eq!(cuantos(&b, "nodos").await, 6000 + 5);
     assert_eq!(cuantos(&b, "conexiones").await, 6000 + 5);
+}
+
+/// Más conexiones para escribir que las de las pruebas: las del servidor.
+async fn con_varias_escrituras(b: &BasePrueba) -> Contexto {
+    let mut config = b.config.clone();
+    config.conexiones_por_reserva = 5;
+    Contexto::nuevo(Bases::conectar(&config).await.unwrap(), &config)
+}
+
+/// Mientras alguien sube, lo que espera otra subida no debe decir si traen lo mismo.
+#[tokio::test]
+async fn una_subida_en_curso_no_dice_lo_que_trae() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_varias_escrituras(&b).await;
+    let (documento, fragmento) = por_revisar(&b, e.beto_compras).await;
+    let mut en_curso = c.bases.escribir_como(e.beto_compras).await.unwrap();
+    guardar(&mut en_curso, documento, &un_nodo(fragmento))
+        .await
+        .unwrap();
+
+    let mut coincide = std::pin::pin!(subir(&c, e.ana_ventas, None, "[[dato:x]]"));
+    let mut distinta = std::pin::pin!(subir(&c, e.luis_ventas, None, "[[dato:otro]]"));
+    let un_rato = Duration::from_millis(700);
+    let (una, otra) = tokio::join!(
+        tokio::time::timeout(un_rato, &mut coincide),
+        tokio::time::timeout(un_rato, &mut distinta)
+    );
+    assert_eq!([una.is_err(), otra.is_err()], [true, true], "quién esperó");
+    // La que no lleva nada al grafo no tiene por qué esperar.
+    let sin_nodos = subir(&c, e.dueno, None, "nada");
+    assert!(tokio::time::timeout(un_rato, sin_nodos).await.is_ok());
+
+    en_curso.commit().await.unwrap();
+    tokio::join!(coincide, distinta);
+    assert_eq!(cuantos(&b, "nodo_identificadores").await, 2);
+}
+
+/// Los cambios de estado y de área no se cruzan con el turno de las subidas.
+#[tokio::test]
+async fn las_acciones_no_esperan_a_una_subida() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_varias_escrituras(&b).await;
+    let (pendiente, _) = por_revisar(&b, e.ana_ventas).await;
+    let (documento, fragmento) = por_revisar(&b, e.beto_compras).await;
+    let mut en_curso = c.bases.escribir_como(e.beto_compras).await.unwrap();
+    guardar(&mut en_curso, documento, &un_nodo(fragmento))
+        .await
+        .unwrap();
+
+    let [ana, dueno] = [sesion(e.ana_ventas), sesion(e.dueno)];
+    let acciones = async {
+        confirmar(&c, &ana, pendiente, &[e.ventas]).await.unwrap();
+        cambiar_areas(&c, &dueno, pendiente, &[e.compras])
+            .await
+            .unwrap();
+        a_papelera(&c, &dueno, pendiente).await.unwrap();
+        restaurar(&c, &dueno, pendiente).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), acciones)
+        .await
+        .expect("esperaron");
 }
 
 /// Un documento por revisar, con un fragmento.
@@ -1241,17 +1315,22 @@ async fn subir_responde_en_pasos_de_tiempo() {
         .texto;
     let ana = Cliente { contexto: c, token };
 
-    let subir = async |texto: &'static str, codigo: StatusCode| {
+    let subir = async |texto: &'static str, codigo: StatusCode, pasos: u32| {
         let inicio = Instant::now();
         let obtenido = ana.post("/api/documentos?titulo=Nota", texto).await.0;
         assert_eq!(obtenido, codigo);
         let tardo = inicio.elapsed();
-        assert!(tardo >= PASO && tardo < PASO * 2, "{texto}: {tardo:?}");
+        assert!(
+            (PASO * pasos..PASO * (pasos + 1)).contains(&tardo),
+            "{texto}: {tardo:?}"
+        );
     };
-    subir("[[dato:nuevo]]", StatusCode::CREATED).await;
-    subir("[[dato:nuevo]] otra", StatusCode::CREATED).await;
-    subir("[[dato:nuevo]]", StatusCode::OK).await;
-    subir("", StatusCode::UNPROCESSABLE_ENTITY).await;
+    // Uno por lo que va al grafo, que se cuenta aparte, y otro por lo demás.
+    subir("[[dato:nuevo]]", StatusCode::CREATED, 2).await;
+    subir("[[dato:nuevo]] otra", StatusCode::CREATED, 2).await;
+    subir("sin nodos", StatusCode::CREATED, 1).await;
+    subir("[[dato:nuevo]]", StatusCode::OK, 1).await;
+    subir("", StatusCode::UNPROCESSABLE_ENTITY, 1).await;
     // Suelta su turno al terminar, sin esperar a responder.
     let respuesta = async {
         let codigo = ana.post("/api/documentos?titulo=Nota", "uno").await.0;
@@ -1270,4 +1349,161 @@ async fn subir_responde_en_pasos_de_tiempo() {
     let ((codigo, respondio), liberado) = tokio::join!(respuesta, liberado);
     assert_eq!(codigo, StatusCode::CREATED);
     assert!(liberado < respondio, "seguía ocupado al responder");
+}
+
+/// Crear muchos nodos tarda más que usar los que otra área ya tenía. Lo que se espera completa
+/// ese tiempo hasta uno que depende solo de la nota.
+#[tokio::test]
+async fn subir_muchos_nodos_no_dice_cuantos_ya_habia() {
+    const PASO: Duration = Duration::from_secs(5);
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = Contexto {
+        paso: PASO,
+        ..b.contexto()
+    };
+    let lista = |clave: &str| -> String {
+        let renglon = |i| format!("{clave}{i}@empresa.mx tiene su lugar en la lista\n");
+        (0..1000).map(renglon).collect()
+    };
+    let subir = async |sujeto, texto: &str| {
+        let inicio = Instant::now();
+        let espera = subir(&c, sujeto, None, texto).await.espera;
+        (espera, inicio.elapsed())
+    };
+
+    for (sujeto, texto) in [
+        (e.beto_compras, lista("a")),
+        (e.ana_ventas, lista("a")),
+        (e.ana_ventas, lista("b")),
+    ] {
+        let (espera, tardo) = subir(sujeto, &texto).await;
+        // Tres pasos por los mil nodos. Lo que tardó de más es lo que no depende del grafo.
+        assert!(
+            espera < PASO * 3 && espera + tardo >= PASO * 3,
+            "{espera:?} {tardo:?}"
+        );
+        assert!(espera > PASO * 2, "{espera:?}");
+    }
+    assert_eq!(subir(e.ana_ventas, "sin nodos").await.0, Duration::ZERO);
+}
+
+// Reparto
+
+/// Pedir los vecinos de ese nodo tarda, como con muchos documentos.
+async fn vecinos_lentos(b: &BasePrueba, segundos: f64) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION vecinos_de_nodo(buscado uuid, relacion text, n integer)
+             RETURNS TABLE (
+                 vecino uuid, conexion uuid, tipo text, sale boolean, pruebas uuid[], lugar bigint
+             )
+             LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+             AS $$ BEGIN PERFORM pg_sleep({segundos}); END $$"
+    )))
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quien_explora_el_grafo_no_detiene_a_los_demas() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let nora = persona(&b, "nora_nominas", e.nominas, "lector").await;
+    let eva = persona(&b, "eva_ventas", e.ventas, "lector").await;
+    vecinos_lentos(&b, 2.5).await;
+    let [ana, luis, eva, nora] = clientes(&mut b, [e.ana_ventas, e.luis_ventas, eva, nora]).await;
+    let ruta = format!("/api/nodos/{}/vecinos", e.nodo_comun);
+
+    let exploran = join_all([&ana, &luis, &eva].map(async |quien| {
+        let cuatro = || join_all((0..4).map(|_| quien.get(&ruta)));
+        [cuatro().await, cuatro().await].concat()
+    }));
+    let trabaja = async {
+        let mut tardaron = Vec::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for ruta in [
+                format!("/api/fragmentos/{}", e.sueldos.fragmento),
+                "/api/buscar?q=sueldos".to_owned(),
+                "/salud".to_owned(),
+            ] {
+                let inicio = Instant::now();
+                let (codigo, cuerpo) = nora.get(&ruta).await;
+                assert_eq!(codigo, StatusCode::OK, "{ruta}: {cuerpo}");
+                tardaron.push(inicio.elapsed());
+            }
+        }
+        tardaron.into_iter().max().unwrap()
+    };
+    let (respuestas, tardo) = tokio::join!(exploran, trabaja);
+
+    println!("lo más que esperó Nora: {tardo:.1?}");
+    assert!(tardo < Duration::from_secs(1), "{tardo:?}");
+    let lleno = (
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"Hay demasiadas consultas a la vez. Intenta de nuevo en un segundo."}"#,
+    );
+    let respuestas = respuestas.concat();
+    let (bien, rechazadas): (Vec<_>, Vec<_>) = respuestas
+        .iter()
+        .map(|(codigo, cuerpo)| (*codigo, cuerpo.as_str()))
+        .partition(|(codigo, _)| *codigo == StatusCode::OK);
+    assert!(bien.len() >= 3, "{}", bien.len());
+    assert!(rechazadas.iter().all(|r| *r == lleno), "{rechazadas:?}");
+}
+
+/// Irse no sirve para saltarse el límite.
+#[tokio::test]
+async fn el_turno_se_libera_cuando_la_base_termina() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    vecinos_lentos(&b, 1.0).await;
+    let [ana] = clientes(&mut b, [e.ana_ventas]).await;
+    let c = &ana.contexto;
+    let suya = sesion(e.ana_ventas);
+    let dos = async {
+        tokio::join!(
+            vecinos(c, &suya, e.nodo_comun, None),
+            vecinos(c, &suya, e.nodo_comun, None)
+        )
+    };
+    let un_poco = Duration::from_millis(300);
+    assert!(tokio::time::timeout(un_poco, dos).await.is_err());
+
+    let mut tercera = std::pin::pin!(c.lecturas.tomar(e.ana_ventas, Lectura::Grafo));
+    let espera = tokio::time::timeout(un_poco, &mut tercera).await;
+    assert!(espera.is_err(), "quedó libre antes de tiempo");
+    assert!(tercera.await.is_some());
+}
+
+/// Quien no encuentra lugar sabe cuándo volver.
+#[tokio::test]
+async fn sin_lugar_para_leer_se_avisa() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let otros = (0..7).map(|_| ana.contexto.lecturas.tomar(Uuid::new_v4(), Lectura::Otra));
+    let turnos = join_all(otros).await;
+    assert!(turnos.iter().all(Option::is_some));
+
+    for ruta in [
+        "/api/buscar?q=norte".to_owned(),
+        "/api/buscar?q=".to_owned(),
+        format!("/api/fragmentos/{}", e.cotizacion.fragmento),
+        format!("/api/nodos/{}", e.nodo_comun),
+        format!("/api/nodos/{}/vecinos", e.nodo_comun),
+    ] {
+        let inicio = Instant::now();
+        let respuesta = ana.peticion(&ruta).await;
+        assert_eq!(respuesta.status(), StatusCode::TOO_MANY_REQUESTS, "{ruta}");
+        assert_eq!(respuesta.headers()[header::RETRY_AFTER], "1");
+        let tardo = inicio.elapsed();
+        let esperado = Duration::from_secs(1)..Duration::from_millis(1700);
+        assert!(esperado.contains(&tardo), "{ruta}: {tardo:?}");
+    }
+    // La salud del servidor y los tokens no dependen de esos lugares.
+    assert_eq!(ana.get("/salud").await.0, StatusCode::OK);
+    drop(turnos);
+    assert_eq!(ana.get("/api/buscar?q=norte").await.0, StatusCode::OK);
 }

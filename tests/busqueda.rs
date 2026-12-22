@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use axum::http::{StatusCode, header};
 use cerebro::busqueda::{ErrorBusqueda, Ficha, Resultado, abrir_fragmento, buscar, tokens_aprox};
-use cerebro::config::Config;
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::documentos::{a_papelera, subir_texto};
 use cerebro::fragmentar::CARACTERES_MAXIMOS;
 use cerebro::grafo::{vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
+use cerebro::turnos::Lectura;
 use comun::{
-    BasePrueba, Cliente, Empresa, Trabajo, base_de_prueba, contar_trabajo, dar_tokens,
+    BasePrueba, Cliente, Empresa, Trabajo, base_de_prueba, clientes, contar_trabajo, dar_tokens,
     fragmento_de, sesion,
 };
 use futures_util::future::join_all;
@@ -1201,8 +1201,15 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
         // Mientras espera ya soltó la única conexión y su turno.
         let mientras = async {
             tokio::time::sleep(PASO / 2).await;
-            let _uno = ana.contexto.busquedas.tomar(e.ana_ventas).await.unwrap();
-            let _dos = ana.contexto.busquedas.tomar(e.ana_ventas).await.unwrap();
+            let lecturas = &ana.contexto.lecturas;
+            let _una = lecturas
+                .tomar(e.ana_ventas, Lectura::Busqueda)
+                .await
+                .unwrap();
+            let _dos = lecturas
+                .tomar(e.ana_ventas, Lectura::Busqueda)
+                .await
+                .unwrap();
             let peticiones = (0..4).map(|_| ana.contexto.peticiones.tomar(e.ana_ventas));
             let turnos = join_all(peticiones).await;
             assert!(turnos.iter().all(Option::is_some));
@@ -1215,23 +1222,6 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
         assert!(tardo >= PASO && tardo < PASO * 2, "{ruta}: {tardo:?}");
         assert!(libre < PASO, "{ruta}: la conexión seguía ocupada");
     }
-}
-
-/// Contextos y clientes que comparten turnos, con las conexiones del servidor de verdad.
-async fn clientes<const N: usize>(b: &mut BasePrueba, sujetos: [Uuid; N]) -> [Cliente; N] {
-    let servidor = Config::desde_variables(|_| None).unwrap();
-    b.config.conexiones_de_lectura = servidor.conexiones_de_lectura;
-    b.bases = Bases::conectar(&b.config).await.unwrap();
-    let maximas = b.bases.lector.options().get_max_connections();
-    assert_eq!(maximas, 10);
-    let contexto = b.contexto();
-    let mut clientes = Vec::new();
-    for sujeto in sujetos {
-        let mut cliente = Cliente::nuevo(b, sujeto).await;
-        cliente.contexto = contexto.clone();
-        clientes.push(cliente);
-    }
-    clientes.try_into().ok().unwrap()
 }
 
 const UN_MOMENTO: Duration = Duration::from_millis(400);
@@ -1534,29 +1524,35 @@ async fn medianas<const N: usize>(
     })
 }
 
-/// Lo que tardan la ficha y los vecinos de cada nodo, por mediana.
+/// Lo que tardan la ficha y los vecinos de cada grupo de nodos, por mediana. Los pide todos
+/// revueltos: con un orden fijo, lo que cambie en la máquina caería siempre del mismo lado.
 async fn medianas_del_grafo<const N: usize>(
     c: &Contexto,
     sujeto: Uuid,
-    nodos: [(Uuid, usize); N],
+    grupos: [(Vec<Uuid>, usize); N],
 ) -> [[Duration; 2]; N] {
+    let mut pedidos: Vec<(Uuid, usize, Uuid)> = grupos
+        .iter()
+        .enumerate()
+        .flat_map(|(grupo, (ids, _))| ids.iter().map(move |id| (Uuid::new_v4(), grupo, *id)))
+        .collect();
+    pedidos.sort();
     let mut tiempos = [(); N].map(|()| [Vec::new(), Vec::new()]);
-    for _ in 0..VECES {
-        for ((nodo, conocidos), [fichas, vecindades]) in nodos.iter().zip(&mut tiempos) {
-            let inicio = Instant::now();
-            let ficha = ver_ficha(c, &sesion(sujeto), *nodo).await.unwrap();
-            fichas.push(inicio.elapsed());
-            assert_eq!(ficha.is_some(), *conocidos > 0);
-            let inicio = Instant::now();
-            let vecindad = vecinos(c, &sesion(sujeto), *nodo, None).await.unwrap();
-            vecindades.push(inicio.elapsed());
-            assert_eq!(vecindad.map_or(0, |v| v.vecinos.len()), *conocidos);
-        }
+    for (_, grupo, nodo) in pedidos {
+        let conocidos = grupos[grupo].1;
+        let inicio = Instant::now();
+        let ficha = ver_ficha(c, &sesion(sujeto), nodo).await.unwrap();
+        tiempos[grupo][0].push(inicio.elapsed());
+        assert_eq!(ficha.is_some(), conocidos > 0);
+        let inicio = Instant::now();
+        let vecindad = vecinos(c, &sesion(sujeto), nodo, None).await.unwrap();
+        tiempos[grupo][1].push(inicio.elapsed());
+        assert_eq!(vecindad.map_or(0, |v| v.vecinos.len()), conocidos);
     }
     tiempos.map(|suyos| {
         suyos.map(|mut suyos| {
             suyos.sort();
-            suyos[VECES / 2]
+            suyos[suyos.len() / 2]
         })
     })
 }
@@ -1620,11 +1616,21 @@ async fn medio_millon_en_menos_de_300_ms() {
     .unwrap()
     .try_into()
     .unwrap();
+    // El popular de compras y, junto a él, clientes de sus documentos.
+    let mut ajenos: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT md5('cliente ' || d)::uuid FROM generate_series(5, 50000, 10) d
+         ORDER BY random() LIMIT 59",
+    )
+    .fetch_all(&b.propietario)
+    .await
+    .unwrap();
+    ajenos.push(ajeno);
+    let inexistentes = ajenos.iter().map(|id| Uuid::from_u128(id.as_u128() ^ 1));
     let nodos = [
-        (popular, 20),
-        (producto, 1),
-        (ajeno, 0),
-        (Uuid::new_v4(), 0),
+        (vec![popular; VECES], 20),
+        (vec![producto; VECES], 1),
+        (ajenos.clone(), 0),
+        (inexistentes.collect(), 0),
     ];
     let nombres = ["popular", "común", "ajeno", "inexistente"];
     let tiempos = medianas_del_grafo(&c, e.luis_ventas, nodos).await;
@@ -1642,8 +1648,12 @@ async fn medio_millon_en_menos_de_300_ms() {
         [ficha_ajena, vecinos_ajenos],
         [sin_ficha, sin_vecinos],
     ] = tiempos;
-    let [del_popular, del_comun] =
-        medianas_del_grafo(&c, e.dueno, [(popular, 20), (producto, 1)]).await;
+    let [del_popular, del_comun] = medianas_del_grafo(
+        &c,
+        e.dueno,
+        [(vec![popular; VECES], 20), (vec![producto; VECES], 1)],
+    )
+    .await;
     println!("dueño, ficha y vecinos: popular {del_popular:.1?}, común {del_comun:.1?}");
 
     // Lo que tarda no debe decir si existe algo ajeno.

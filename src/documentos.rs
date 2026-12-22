@@ -3,8 +3,10 @@
 //! Quién puede hacer cada cosa lo deciden las funciones de la base (0004). `escribir_sesion`
 //! comprueba antes que el token siga vigente y permita hacer cambios.
 
+use std::collections::HashSet;
 use std::io;
 use std::iter::once;
+use std::time::{Duration, Instant};
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use serde::Serialize;
@@ -19,6 +21,7 @@ use crate::fragmentar::{Fragmento, fragmentar};
 use crate::grafo::{Extraccion, extraer_todo};
 use crate::nombres;
 use crate::originales::Guardado;
+use crate::paso::lo_que_falta;
 use crate::sesion::{ErrorSesion, Sesion};
 
 pub const TAMANO_MAXIMO: usize = 10 * 1024 * 1024;
@@ -41,7 +44,18 @@ pub struct Subida {
     /// Dice que la nota menciona más de lo que se conecta.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aviso: Option<&'static str>,
+    /// Lo que hay que esperar antes de responder, para no revelar cuánto de lo que menciona ya
+    /// estaba en el grafo.
+    #[serde(skip)]
+    pub espera: Duration,
 }
+
+/// Lo que pesa guardar cada cosa. Lo que puede existir ya o tener que crearse pesa más: 2,000
+/// nodos tardan unos 150 ms, y unos 30 más si son nuevos. Las menciones siempre se crean.
+const PESO_DE_NODO: usize = 5;
+const PESO_DE_CONEXION: usize = 2;
+/// Lo que se guarda en un paso, con el doble de margen.
+const PESO_POR_PASO: usize = 2000;
 
 const NO_CUPO_TODO: &str = "La nota menciona demasiadas cosas: algunas no se conectaron.";
 
@@ -138,8 +152,15 @@ pub async fn subir_texto(
 
     // Si algo falla de aquí en adelante, el original se queda: puede ser el de otra subida.
     let mut tx = contexto.bases.escribir_sesion(sesion).await?;
-    if let Some(subida) = repetida(&mut tx, &guardado.huella, area).await? {
-        return Ok(subida);
+    let aviso = incompleta.then_some(NO_CUPO_TODO);
+    if let Some((documento, estado)) = repetida(&mut tx, &guardado.huella, area).await? {
+        return Ok(Subida {
+            documento,
+            estado,
+            repetido: true,
+            aviso,
+            espera: Duration::ZERO,
+        });
     }
     let nota = Nota {
         titulo,
@@ -148,15 +169,33 @@ pub async fn subir_texto(
         zona_horaria: &contexto.zona_horaria,
     };
     let (documento, fragmentos) = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
+    // Desde aquí el tiempo depende de lo que ya había en el grafo, así que se completa hasta uno
+    // que depende solo de la nota. Se mide aparte del resto, que quien sube puede alargar a su
+    // gusto para que la diferencia caiga en un borde.
+    let inicio = Instant::now();
     conectar(&mut tx, documento, &fragmentos, &extracciones).await?;
     let estado = publicar(&mut tx, documento, area).await?;
     tx.commit().await?;
+    let espera = lo_que_falta(
+        inicio.elapsed(),
+        paso_del_grafo(contexto.paso, &extracciones),
+    );
     Ok(Subida {
         documento,
         estado,
         repetido: false,
-        aviso: incompleta.then_some(NO_CUPO_TODO),
+        aviso,
+        espera,
     })
+}
+
+fn paso_del_grafo(paso: Duration, extracciones: &[Extraccion]) -> Duration {
+    let menciones = || extracciones.iter().flat_map(|e| &e.nodos);
+    let nodos: HashSet<_> = menciones().map(|nodo| &nodo.identificador).collect();
+    let conexiones: usize = extracciones.iter().map(|e| e.conexiones.len()).sum();
+    let peso = nodos.len() * PESO_DE_NODO + conexiones * PESO_DE_CONEXION + menciones().count();
+    let pasos = peso.div_ceil(PESO_POR_PASO);
+    paso.saturating_mul(u32::try_from(pasos).unwrap_or(u32::MAX))
 }
 
 /// Cómo empiezan los archivos que no son texto aunque no tengan caracteres nulos.
@@ -196,22 +235,20 @@ async fn repetida(
     tx: &mut PgConnection,
     huella: &[u8],
     pedida: Option<Uuid>,
-) -> sqlx::Result<Option<Subida>> {
+) -> sqlx::Result<Option<(Uuid, Estado)>> {
     let fila: Option<(Uuid, bool)> =
         sqlx::query_as("SELECT documento, publicado FROM documento_repetido($1, $2)")
             .bind(huella)
             .bind(pedida)
             .fetch_optional(tx)
             .await?;
-    Ok(fila.map(|(documento, publicado)| Subida {
-        documento,
-        estado: if publicado {
+    Ok(fila.map(|(documento, publicado)| {
+        let estado = if publicado {
             Estado::Listo
         } else {
             Estado::PorRevisar
-        },
-        repetido: true,
-        aviso: None,
+        };
+        (documento, estado)
     }))
 }
 
@@ -290,8 +327,8 @@ async fn agregar(
     Ok((documento, once(ficha).chain(ids).collect()))
 }
 
-/// Pasa al grafo lo que se sacó de cada fragmento. Va al final porque otra subida con los mismos
-/// nodos espera desde aquí hasta que esta termine.
+/// Pasa al grafo lo que se sacó de cada fragmento. Va al final porque desde aquí hasta que esta
+/// termine esperan las demás subidas que agregan algo al grafo.
 async fn conectar(
     tx: &mut PgConnection,
     documento: Uuid,
@@ -414,5 +451,32 @@ async fn pedir(
             let causa = format!("resultado desconocido: {otro}");
             Err(ErrorAccion::Base(sqlx::Error::Decode(causa.into())))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_paso_del_grafo_depende_de_lo_que_trae_la_nota() {
+        const PASO: Duration = Duration::from_millis(100);
+        let pasos = |textos: &[String]| {
+            let (extracciones, _) = extraer_todo(textos.iter().map(String::as_str));
+            paso_del_grafo(PASO, &extracciones).as_millis() / PASO.as_millis()
+        };
+        let parte = |desde: usize| -> String {
+            (desde..desde + 50)
+                .map(|i| format!("[[dato:n{i}]] "))
+                .collect()
+        };
+        assert_eq!(pasos(&["sin nodos".to_owned()]), 0);
+        assert_eq!(pasos(&["[[dato:uno]]".to_owned()]), 1);
+        let distintos: Vec<String> = (0..40).map(|i| parte(i * 50)).collect();
+        assert_eq!(pasos(&distintos[..10]), 2);
+        assert_eq!(pasos(&distintos[..20]), 3);
+        assert_eq!(pasos(&distintos), 6);
+        // Repetir los mismos 50 nodos 20,000 veces no es traer 20,000 nodos.
+        assert_eq!(pasos(&vec![parte(0); 400]), 11);
     }
 }

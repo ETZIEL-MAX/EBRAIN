@@ -8,7 +8,7 @@ use axum::extract::FromRef;
 use crate::config::Config;
 use crate::db::Bases;
 use crate::originales::Originales;
-use crate::turnos::{Cupo, Turnos};
+use crate::turnos::{Cupo, Lecturas, Turnos};
 
 #[derive(Clone)]
 pub struct Contexto {
@@ -18,8 +18,8 @@ pub struct Contexto {
     pub peticiones: Turnos,
     /// Uno por sujeto y dos en total: cada subida ocupa además memoria y disco.
     pub subidas: Turnos,
-    /// Dos por sujeto y tres en total: de las conexiones de lectura siempre quedan para validar tokens.
-    pub busquedas: Turnos,
+    /// Para usar una conexión de lectura después de validar el token.
+    pub lecturas: Lecturas,
     pub zona_horaria: String,
     pub espera_cuerpo: Duration,
     pub paso: Duration,
@@ -34,7 +34,7 @@ impl Contexto {
             originales: Originales::en(&config.datos),
             peticiones: Turnos::por_sujeto(cupo(4, 16)),
             subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 0)),
-            busquedas: Turnos::por_sujeto(cupo(2, 0)).en_total(cupo(3, 16)),
+            lecturas: Lecturas::nuevas(),
             zona_horaria: config.zona_horaria.clone(),
             espera_cuerpo: config.espera_cuerpo,
             paso: config.paso,

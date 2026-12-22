@@ -14,8 +14,10 @@ use uuid::Uuid;
 
 use crate::busqueda::{como_json, recortar, tiene_codigo, tokens_aprox};
 use crate::contexto::Contexto;
+use crate::db::EnLectura;
 use crate::nombres;
 use crate::sesion::{ErrorSesion, Sesion};
+use crate::turnos::Lectura;
 
 const NODOS_POR_FRAGMENTO: usize = 50;
 const CONEXIONES_POR_FRAGMENTO: usize = 50;
@@ -183,7 +185,9 @@ fn rfcs(texto: &[char]) -> impl Iterator<Item = String> {
 }
 
 /// El RFC que empieza ahí: tres o cuatro letras, una fecha y tres de homoclave, donde el último
-/// siempre es un número o una A. Entre las partes puede haber guiones o espacios.
+/// siempre es un número o una A. Entre las partes puede haber guiones o espacios. Con solo
+/// espacios, además debe ir en mayúsculas y con una letra en la homoclave: «por 251201 100» son
+/// palabras y números.
 fn rfc_en(texto: &[char], inicio: usize) -> Option<String> {
     let es_letra = |c: &char| c.is_ascii_alphabetic() || matches!(c, 'ñ' | 'Ñ' | '&');
     // Pegado a otra cosa es parte de una palabra, una clave más larga o un correo.
@@ -193,12 +197,10 @@ fn rfc_en(texto: &[char], inicio: usize) -> Option<String> {
     }
     let sin_separador = |desde: usize| {
         let es_separador = |c: &&char| " \u{a0}-‐‑‒–".contains(**c);
-        desde
-            + texto[desde..]
-                .iter()
-                .take(3)
-                .take_while(es_separador)
-                .count()
+        let separador = texto[desde..].iter().take(3).take_while(es_separador);
+        let largo = separador.clone().count();
+        let solo_espacios = largo > 0 && separador.clone().all(|c| c.is_whitespace());
+        (desde + largo, solo_espacios)
     };
 
     let letras = texto[inicio..].iter().take(5).take_while(|c| es_letra(c));
@@ -206,18 +208,22 @@ fn rfc_en(texto: &[char], inicio: usize) -> Option<String> {
     if !(3..=4).contains(&(fin_letras - inicio)) {
         return None;
     }
-    let fecha = sin_separador(fin_letras);
+    let (fecha, con_espacio) = sin_separador(fin_letras);
     let digitos = texto.get(fecha..fecha + 6)?;
     if !digitos.iter().all(char::is_ascii_digit) || !es_fecha(digitos) {
         return None;
     }
-    let clave = sin_separador(fecha + 6);
+    let (clave, con_otro_espacio) = sin_separador(fecha + 6);
     let homoclave = texto.get(clave..clave + 3)?;
     let bien = homoclave.iter().all(char::is_ascii_alphanumeric)
         && matches!(homoclave[2], '0'..='9' | 'a' | 'A')
         && !texto.get(clave + 3).is_some_and(pegado);
-    bien.then(|| {
-        let partes = [&texto[inicio..fin_letras], digitos, homoclave].concat();
+    let letras = &texto[inicio..fin_letras];
+    let seguro = !(con_espacio || con_otro_espacio)
+        || homoclave.iter().any(char::is_ascii_alphabetic)
+            && !letras.iter().chain(homoclave).any(|c| c.is_lowercase());
+    (bien && seguro).then(|| {
+        let partes = [letras, digitos, homoclave].concat();
         partes.iter().flat_map(|c| c.to_uppercase()).collect()
     })
 }
@@ -431,6 +437,8 @@ pub enum Sentido {
 #[derive(Debug)]
 pub enum ErrorGrafo {
     Sesion(ErrorSesion),
+    /// Ya hay tantas lecturas como se pueden atender.
+    MuchasLecturas,
     /// La base no terminó a tiempo.
     Tardanza,
     Base(sqlx::Error),
@@ -453,6 +461,12 @@ impl From<sqlx::Error> for ErrorGrafo {
     }
 }
 
+async fn empezar(contexto: &Contexto, sesion: &Sesion) -> Result<EnLectura, ErrorGrafo> {
+    let turno = contexto.lecturas.tomar(sesion.sujeto, Lectura::Grafo).await;
+    let turno = turno.ok_or(ErrorGrafo::MuchasLecturas)?;
+    Ok(contexto.bases.leer_sesion(turno, sesion).await?)
+}
+
 /// Un nodo y dónde se menciona, o `None` si no existe o no aparece en nada publicado que pueda
 /// ver. Ya como JSON, no pasa de 800 tokens.
 pub async fn ver_ficha(
@@ -469,7 +483,7 @@ pub async fn ver_ficha(
         titulo: String,
         fecha: String,
     }
-    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    let mut tx = empezar(contexto, sesion).await?;
     let filas: Vec<Fila> = sqlx::query_as(
         "SELECT c.tipo, c.es_nombre, m.nombre_visto AS nombre, m.fragmento_id AS fragmento,
                 d.titulo, to_char(d.creado AT TIME ZONE $2, 'YYYY-MM-DD') AS fecha
@@ -483,7 +497,7 @@ pub async fn ver_ficha(
     .bind(&contexto.zona_horaria)
     .fetch_all(&mut *tx)
     .await?;
-    tx.rollback().await?;
+    tx.terminar().await?;
 
     let (nombres, menciones): (Vec<Fila>, Vec<Fila>) = filas.into_iter().partition(|f| f.es_nombre);
     let Some((principal, otros)) = nombres.split_first() else {
@@ -524,7 +538,7 @@ pub async fn vecinos(
     let relacion = tipo
         .filter(|tipo| !tipo.trim().is_empty())
         .map(|tipo| leer_relacion(tipo).unwrap_or_default());
-    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    let mut tx = empezar(contexto, sesion).await?;
     let conexiones: Vec<(Uuid, String, bool, Vec<Uuid>)> = sqlx::query_as(
         "SELECT c.vecino, c.tipo, c.sale, v.pruebas
          FROM vecinos_de_nodo($1, $2, $3) c
@@ -564,7 +578,7 @@ pub async fn vecinos(
     .bind(buscados)
     .fetch_all(&mut *tx)
     .await?;
-    tx.rollback().await?;
+    tx.terminar().await?;
 
     let nombres: HashMap<Uuid, (String, String)> = nombres
         .into_iter()
@@ -656,12 +670,12 @@ mod tests {
             "ABC010101AB1",
             "abc010101ab1",
             "ABC-010101-AB1",
-            "Abc 010101 aB1",
+            "Abc - 010101-aB1",
             "ABC - 010101 - AB1",
             "RFC:ABC010101AB1.",
             "(ABC010101AB1)",
             "RFC-ABC010101AB1",
-            "de abc 010101 ab1, y",
+            "de ABC 010101 AB1, y",
             "factura_n.º1/ABC010101AB1.xml",
         ] {
             assert_eq!(nodos(texto), ["rfc ABC010101AB1 → ABC010101AB1"], "{texto}");
@@ -701,6 +715,18 @@ mod tests {
             "ABC010229AB1",
             // El último siempre es un número o una A.
             "del 251201 por",
+            // Con espacios, solo como lo escribe el SAT: aquí son palabras y números.
+            "abc 010101 ab1",
+            "Pedido por 251201 100 piezas",
+            "Pago del 251201 200 pesos",
+            "Para 260115 350 cajas de tubo",
+            "Son 010203 101 facturas",
+            "Folio con 250630 12a entrega",
+            "Lote tipo 240229 001",
+            "PEDIDO POR 251201 100 PIEZAS",
+            "Entra a las 251201 900, sale 251202 180",
+            "ABC\u{a0}010101\u{a0}111",
+            "por 251201-100 piezas",
             // Es de un correo.
             "abc010101ab1@x.mx",
             // En otro renglón ya es otra cosa.

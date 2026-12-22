@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-/// Lo que se espera por un lugar.
+/// Lo que se espera por un turno, en todas sus filas juntas.
 const ESPERA: Duration = Duration::from_secs(1);
 
 /// Cuántos caben a la vez y cuántos más pueden esperar. Los demás se rechazan de inmediato,
@@ -47,6 +47,10 @@ impl Turnos {
 
     /// `None` si no hubo lugar. Quien espera su turno no debe tener una conexión.
     pub async fn tomar(&self, sujeto: Uuid) -> Option<Turno> {
+        self.tomar_antes(sujeto, Instant::now() + ESPERA).await
+    }
+
+    async fn tomar_antes(&self, sujeto: Uuid, limite: Instant) -> Option<Turno> {
         let fila = self
             .filas
             .lock()
@@ -54,9 +58,9 @@ impl Turnos {
             .entry(sujeto)
             .or_insert_with(|| Fila::nueva(self.por_sujeto))
             .clone();
-        let suyo = fila.entrar().await?;
+        let suyo = fila.entrar(limite).await?;
         let de_todos = match &self.todos {
-            Some(fila) => Some(fila.entrar().await?),
+            Some(fila) => Some(fila.entrar(limite).await?),
             None => None,
         };
         Some(Turno {
@@ -87,21 +91,73 @@ impl Fila {
     }
 
     /// Un lugar que se desocupa es de quien lleva más tiempo esperando.
-    async fn entrar(&self) -> Option<OwnedSemaphorePermit> {
+    async fn entrar(&self, limite: Instant) -> Option<OwnedSemaphorePermit> {
         if let Ok(lugar) = self.lugares.clone().try_acquire_owned() {
             return Some(lugar);
         }
         let _esperando = self.en_espera.try_acquire().ok()?;
-        timeout(ESPERA, self.lugares.clone().acquire_owned())
+        timeout_at(limite, self.lugares.clone().acquire_owned())
             .await
             .ok()?
             .ok()
     }
 }
 
+/// Para qué se lee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lectura {
+    Busqueda,
+    /// La ficha o los vecinos de un nodo.
+    Grafo,
+    Otra,
+}
+
+/// Reparte las conexiones de lectura. Quien ya tiene lugar en una fila puede esperar en la
+/// siguiente, y siempre van en el mismo orden: la del sujeto, la del tipo de lectura y la de
+/// todas. Así nadie se queda esperando a quien lo espera.
+#[derive(Clone)]
+pub struct Lecturas {
+    busquedas: Turnos,
+    grafo: Turnos,
+    todas: Fila,
+}
+
+impl Lecturas {
+    /// Siete a la vez: de las diez conexiones quedan tres para validar tokens y revisar la
+    /// salud. Las búsquedas y el grafo juntos no llenan las siete.
+    pub fn nuevas() -> Self {
+        let cupo = |lugares, en_espera| Cupo { lugares, en_espera };
+        Self {
+            busquedas: Turnos::por_sujeto(cupo(2, 0)).en_total(cupo(3, 16)),
+            grafo: Turnos::por_sujeto(cupo(2, 2)).en_total(cupo(3, 16)),
+            todas: Fila::nueva(cupo(7, 64)),
+        }
+    }
+
+    /// Como `Turnos::tomar`.
+    pub async fn tomar(&self, sujeto: Uuid, lectura: Lectura) -> Option<TurnoDeLectura> {
+        let limite = Instant::now() + ESPERA;
+        let de_su_tipo = match lectura {
+            Lectura::Busqueda => Some(self.busquedas.tomar_antes(sujeto, limite).await?),
+            Lectura::Grafo => Some(self.grafo.tomar_antes(sujeto, limite).await?),
+            Lectura::Otra => None,
+        };
+        Some(TurnoDeLectura {
+            _de_su_tipo: de_su_tipo,
+            _de_todas: self.todas.entrar(limite).await?,
+        })
+    }
+}
+
+/// Lo exige `Bases::leer_sesion`, y solo lo da `Lecturas`.
+pub struct TurnoDeLectura {
+    _de_su_tipo: Option<Turno>,
+    _de_todas: OwnedSemaphorePermit,
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -172,5 +228,58 @@ mod tests {
         drop(turno);
         // Al otro no se le quedó ocupado el suyo.
         assert_eq!(probar(&turnos, OTRO).await, (true, false));
+    }
+
+    /// Turnos para leer eso, uno por cada sujeto.
+    async fn varias(l: &Lecturas, sujetos: &[Uuid], que: Lectura) -> Vec<TurnoDeLectura> {
+        let mut turnos = Vec::new();
+        for sujeto in sujetos {
+            turnos.push(l.tomar(*sujeto, que).await.expect("no hubo lugar"));
+        }
+        turnos
+    }
+
+    #[tokio::test]
+    async fn siempre_quedan_lugares_para_las_demas_lecturas() {
+        let l = Lecturas::nuevas();
+        let sujetos = [1, 2, 3, 4].map(Uuid::from_u128);
+        let _buscan = varias(&l, &[sujetos[0], sujetos[0], sujetos[1]], Lectura::Busqueda).await;
+        let _exploran = varias(&l, &[sujetos[0], sujetos[0], sujetos[1]], Lectura::Grafo).await;
+        for que in [Lectura::Busqueda, Lectura::Grafo] {
+            assert!(l.tomar(sujetos[3], que).await.is_none());
+        }
+        let abre = varias(&l, &[sujetos[3]], Lectura::Otra).await;
+        // Siete en total.
+        assert!(l.tomar(sujetos[2], Lectura::Otra).await.is_none());
+        drop(abre);
+        assert!(l.tomar(sujetos[2], Lectura::Otra).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn cada_quien_explora_con_dos_y_la_espera_es_de_un_segundo_en_total() {
+        let l = Lecturas::nuevas();
+        let suyos = varias(&l, &[UNO, UNO], Lectura::Grafo).await;
+        assert!(l.tomar(UNO, Lectura::Grafo).await.is_none());
+        let otro = varias(&l, &[OTRO], Lectura::Grafo).await;
+        let _demas = varias(&l, &[UNO; 4], Lectura::Otra).await;
+
+        // Espera su propio lugar, después el de su tipo y al final el de todas.
+        let soltar = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(suyos);
+        };
+        let inicio = Instant::now();
+        let (primera, ()) = tokio::join!(l.tomar(UNO, Lectura::Grafo), soltar);
+        assert!(primera.is_some());
+        drop((primera, otro));
+        assert!(inicio.elapsed() < ESPERA);
+
+        let _todas = varias(&l, &[OTRO; 3], Lectura::Otra).await;
+        let inicio = Instant::now();
+        assert!(l.tomar(UNO, Lectura::Grafo).await.is_none());
+        assert!(inicio.elapsed() < ESPERA + Duration::from_millis(300));
+        // No se le quedó ocupado el lugar que sí había tomado.
+        drop(_todas);
+        varias(&l, &[UNO, UNO], Lectura::Grafo).await;
     }
 }

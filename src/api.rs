@@ -109,9 +109,16 @@ async fn subir(
         let _turno = turno;
         documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await
     });
-    // Usar un nodo que ya existe y crearlo pueden tardar distinto. El paso se cuenta desde que
-    // llegó el archivo: si contara el envío, quien sube elegiría dónde cae el borde.
-    let subida = a_paso(paso, subida)
+    // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
+    // dónde cae el borde.
+    let subida = a_paso(paso, async {
+        let subida = subida.await;
+        if let Ok(Ok(subida)) = &subida {
+            tokio::time::sleep(subida.espera).await;
+        }
+        subida
+    });
+    let subida = subida
         .await
         .map_err(|error| ErrorSubida::Archivo(error.into()))??;
     let codigo = if subida.repetido {

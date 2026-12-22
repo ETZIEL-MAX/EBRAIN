@@ -584,7 +584,7 @@ impl Cliente {
         leer(self.peticion(ruta).await).await
     }
 
-    pub async fn post(&self, ruta: &str, cuerpo: &'static str) -> (StatusCode, String) {
+    pub async fn post(&self, ruta: &str, cuerpo: impl Into<Body>) -> (StatusCode, String) {
         leer(self.enviar(Request::post(ruta), cuerpo.into()).await).await
     }
 }
@@ -593,4 +593,21 @@ async fn leer(respuesta: Response) -> (StatusCode, String) {
     let codigo = respuesta.status();
     let cuerpo = to_bytes(respuesta.into_body(), 64 * 1024).await.unwrap();
     (codigo, String::from_utf8(cuerpo.to_vec()).unwrap())
+}
+
+/// Contextos y clientes que comparten turnos, con las conexiones del servidor de verdad.
+pub async fn clientes<const N: usize>(b: &mut BasePrueba, sujetos: [Uuid; N]) -> [Cliente; N] {
+    let servidor = Config::desde_variables(|_| None).unwrap();
+    b.config.conexiones_de_lectura = servidor.conexiones_de_lectura;
+    b.bases = Bases::conectar(&b.config).await.unwrap();
+    let maximas = b.bases.lector.options().get_max_connections();
+    assert_eq!(maximas, 10);
+    let contexto = b.contexto();
+    let mut clientes = Vec::new();
+    for sujeto in sujetos {
+        let mut cliente = Cliente::nuevo(b, sujeto).await;
+        cliente.contexto = contexto.clone();
+        clientes.push(cliente);
+    }
+    clientes.try_into().ok().unwrap()
 }

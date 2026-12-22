@@ -13,6 +13,7 @@ use cerebro::administracion::{Administracion, NuevaArea, NuevoSujeto, Rol};
 use cerebro::api::EnTurno;
 use cerebro::config::Usuario;
 use cerebro::sesion::{self, ErrorSesion, Sesion, TipoSujeto};
+use cerebro::turnos::{Lectura, Lecturas};
 use comun::{BasePrueba, base_de_prueba, empresa};
 use futures_util::future::join_all;
 use sqlx::{Connection, PgConnection};
@@ -655,8 +656,9 @@ async fn cada_transaccion_vuelve_a_comprobar_el_token() {
         .unwrap();
     let sesion = sesion::validar(&b.bases, &nuevo.texto).await.unwrap();
     let probar = async |sesion: &Sesion| {
+        let turno = Lecturas::nuevas().tomar(sesion.sujeto, Lectura::Otra).await;
         (
-            b.bases.leer_sesion(sesion).await.map(drop),
+            b.bases.leer_sesion(turno.unwrap(), sesion).await.map(drop),
             b.bases.escribir_sesion(sesion).await.map(drop),
         )
     };

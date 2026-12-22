@@ -24,9 +24,10 @@ CREATE INDEX ON versiones (documento_id) WHERE NOT vigente;
 -- nodos y conexiones que falten y usa los demás. No recibe ni devuelve identificadores de nodos,
 -- y si algo no cuadra falla, con toda la subida.
 --
--- Dos subidas a la vez pueden traer los mismos nodos. Cada una espera por los que la otra está
--- creando, así que todas los agregan en el mismo orden: primero identificadores y después
--- conexiones.
+-- Guarda una subida a la vez. Sin ese turno, PostgreSQL hace esperar a la que trae un nodo que
+-- otra está creando, y esa espera diría qué está subiendo otra área en ese momento. Con él,
+-- solo dice que alguien está subiendo algo. Es lo primero que se pide y quien lo tiene solo
+-- bloquea su propio documento; las demás acciones nunca lo piden, así que no pueden cruzarse.
 CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
@@ -36,6 +37,7 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS v
         destinos uuid[];
         tipos text[];
     BEGIN
+        PERFORM pg_advisory_xact_lock(x'CE4EB4000003'::bigint);
         PERFORM FROM documentos
         WHERE id = documento AND estado = 'por_revisar' AND subido_por = sujeto_actual()
         FOR SHARE;
@@ -55,6 +57,7 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS v
 
         -- El identificador va antes que su nodo para no crear nodos de más si otra subida gana.
         -- La referencia se comprueba al final de la orden.
+        -- Se agregan en orden, por si algún día otra función lo hace sin pedir ese turno.
         WITH nuevos AS (
             INSERT INTO nodo_identificadores (nodo_id, clase, valor)
                 SELECT gen_random_uuid(), p.clase, p.valor

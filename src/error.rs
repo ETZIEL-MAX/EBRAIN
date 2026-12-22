@@ -34,6 +34,8 @@ pub enum ErrorApi {
     MuchasSubidas,
     /// Ese token, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
     MuchasBusquedas,
+    /// Lo mismo con las demás lecturas.
+    MuchasLecturas,
     /// La base no terminó de buscar a tiempo.
     BusquedaLenta,
     /// La base no terminó de leer un nodo a tiempo.
@@ -110,6 +112,7 @@ impl From<ErrorBusqueda> for ErrorApi {
                 Self::NoValido("Busca como máximo 8 alternativas distintas separadas con «OR».")
             }
             ErrorBusqueda::MuchasBusquedas => Self::MuchasBusquedas,
+            ErrorBusqueda::MuchasLecturas => Self::MuchasLecturas,
             ErrorBusqueda::Tardanza => Self::BusquedaLenta,
             ErrorBusqueda::Base(causa) => Self::base_caida("Una búsqueda", &causa),
         }
@@ -120,6 +123,7 @@ impl From<ErrorGrafo> for ErrorApi {
     fn from(error: ErrorGrafo) -> Self {
         match error {
             ErrorGrafo::Sesion(error) => error.into(),
+            ErrorGrafo::MuchasLecturas => Self::MuchasLecturas,
             ErrorGrafo::Tardanza => Self::GrafoLento,
             ErrorGrafo::Base(causa) => Self::base_caida("La lectura de un nodo", &causa),
         }
@@ -188,6 +192,12 @@ impl IntoResponse for ErrorApi {
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "1")],
                 cuerpo("Hay demasiadas búsquedas a la vez. Intenta de nuevo en un segundo."),
+            )
+                .into_response(),
+            Self::MuchasLecturas => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                cuerpo("Hay demasiadas consultas a la vez. Intenta de nuevo en un segundo."),
             )
                 .into_response(),
             Self::BusquedaLenta => (

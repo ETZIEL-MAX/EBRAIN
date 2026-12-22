@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::contexto::Contexto;
 use crate::sesion::{ErrorSesion, Sesion};
+use crate::turnos::{Lectura, TurnoDeLectura};
 
 const FICHAS_MAXIMAS: i32 = 10;
 const NODOS_MAXIMOS: i32 = 5;
@@ -88,6 +89,8 @@ pub enum ErrorBusqueda {
     MuchasAlternativas,
     /// Ese sujeto, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
     MuchasBusquedas,
+    /// Ya hay tantas lecturas de cualquier tipo como se pueden atender.
+    MuchasLecturas,
     /// La base no terminó a tiempo.
     Tardanza,
     Base(sqlx::Error),
@@ -140,24 +143,24 @@ pub async fn buscar(
     let consulta = interpretar(consulta)?;
     if consulta.is_empty() {
         // Un token revocado se rechaza aunque no haya nada que buscar.
-        contexto.bases.leer_sesion(sesion).await?;
+        let turno = turno(contexto, sesion, Lectura::Otra).await?;
+        contexto.bases.leer_sesion(turno, sesion).await?;
         return Ok(Resultado::default());
     }
-    let turno = contexto
-        .busquedas
-        .tomar(sesion.sujeto)
-        .await
-        .ok_or(ErrorBusqueda::MuchasBusquedas)?;
-    // En su propia tarea: si quien busca se desconecta, la base sigue ocupada y el turno no
-    // debe quedar libre antes de tiempo.
-    let (contexto, sesion) = (contexto.clone(), sesion.clone());
-    let (filas, nodos) = tokio::spawn(async move {
-        let _turno = turno;
-        encontrar(&contexto, &sesion, &consulta).await
-    })
-    .await
-    .map_err(|error| sqlx::Error::Io(error.into()))??;
+    let (filas, nodos) = encontrar(contexto, sesion, &consulta).await?;
     Ok(ajustar_resultado(&filas, &nodos))
+}
+
+async fn turno(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    lectura: Lectura,
+) -> Result<TurnoDeLectura, ErrorBusqueda> {
+    let turno = contexto.lecturas.tomar(sesion.sujeto, lectura).await;
+    turno.ok_or(match lectura {
+        Lectura::Busqueda => ErrorBusqueda::MuchasBusquedas,
+        _ => ErrorBusqueda::MuchasLecturas,
+    })
 }
 
 async fn encontrar(
@@ -165,7 +168,8 @@ async fn encontrar(
     sesion: &Sesion,
     consulta: &str,
 ) -> Result<(Vec<Fila>, Vec<NodoBreve>), ErrorBusqueda> {
-    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    let turno = turno(contexto, sesion, Lectura::Busqueda).await?;
+    let mut tx = contexto.bases.leer_sesion(turno, sesion).await?;
     // Cada forma de leer el texto encuentra palabras que la otra no: «facturación» y
     // «facturaciones» coinciden solo con acentos; «antigüedad» y «antiguedad», solo sin ellos.
     let filas: sqlx::Result<Vec<Fila>> = sqlx::query_as(
@@ -199,8 +203,7 @@ async fn encontrar(
     } else {
         nodos_de(&mut tx, &filas).await?
     };
-    // Devuelve la conexión antes que el turno.
-    tx.rollback().await?;
+    tx.terminar().await?;
     Ok((filas, nodos))
 }
 
@@ -285,7 +288,8 @@ pub async fn abrir_fragmento(
     sesion: &Sesion,
     id: Uuid,
 ) -> Result<Option<FragmentoAbierto>, ErrorBusqueda> {
-    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    let turno = turno(contexto, sesion, Lectura::Otra).await?;
+    let mut tx = contexto.bases.leer_sesion(turno, sesion).await?;
     let fila: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
         "SELECT d.id, d.titulo, f.ubicacion::text,
                 to_char(d.creado AT TIME ZONE $2, 'YYYY-MM-DD'), f.texto
@@ -297,7 +301,7 @@ pub async fn abrir_fragmento(
     .bind(&contexto.zona_horaria)
     .fetch_optional(&mut *tx)
     .await?;
-    tx.rollback().await?;
+    tx.terminar().await?;
     Ok(fila.map(|(documento, titulo, ubicacion, fecha, texto)| {
         ajustar_fragmento(FragmentoAbierto {
             documento,
