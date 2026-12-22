@@ -12,11 +12,22 @@ GRANT EXECUTE ON FUNCTION sin_acentos(text) TO cerebro_app;
 
 -- Concesiones
 
-GRANT SELECT ON documentos, versiones, fragmentos, nodos, menciones, conexiones, pruebas
+GRANT SELECT ON documentos, versiones, fragmentos, menciones, conexiones, pruebas
     TO cerebro_lector, cerebro_app;
-GRANT INSERT ON documentos, versiones, fragmentos, menciones, pruebas TO cerebro_app;
+-- Sin unido_a: revelaría el id de un nodo que quizá solo aparece en otra área.
+GRANT SELECT (id, tipo) ON nodos TO cerebro_lector, cerebro_app;
+-- El grafo no: con el UUID de una conexión ajena bastaría agregarle una prueba para verla.
+GRANT INSERT ON documentos, versiones, fragmentos TO cerebro_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON areas, sujetos, sujeto_areas, tokens TO cerebro_gestor;
-GRANT INSERT ON auditoria TO cerebro_auditor;
+-- Sin momento: la hora la pone la base.
+GRANT INSERT (id, sujeto_id, accion, resultado, detalle) ON auditoria TO cerebro_auditor;
+
+-- EXPLAIN estima con los valores más frecuentes de toda la tabla, sin aplicar RLS.
+ALTER TABLE documentos ALTER titulo SET STATISTICS 0;
+ALTER TABLE versiones ALTER huella SET STATISTICS 0;
+ALTER TABLE nodos ALTER tipo SET STATISTICS 0;
+ALTER TABLE menciones ALTER nombre_visto SET STATISTICS 0;
+ALTER TABLE conexiones ALTER tipo SET STATISTICS 0;
 
 -- Visibilidad
 
@@ -106,19 +117,29 @@ CREATE POLICY agregar ON fragmentos FOR INSERT TO cerebro_app
           AND d.subido_por = (SELECT sujeto_actual()) AND d.estado = 'por_revisar'
     ));
 
-CREATE POLICY agregar ON menciones FOR INSERT TO cerebro_app
-    WITH CHECK (EXISTS (
-        SELECT FROM documentos d
-        WHERE d.id = menciones.documento_id
-          AND d.subido_por = (SELECT sujeto_actual()) AND d.estado = 'por_revisar'
-    ));
+-- La política lee el estado sin bloquearlo: si alguien confirma el documento en ese
+-- momento, lo agregado se publicaría sin revisar. El disparador espera a que termine
+-- y vuelve a comprobar. Incluye al autor para que lo ajeno y lo inexistente den el
+-- mismo error, y para no esperar por un documento ajeno.
+CREATE FUNCTION exigir_por_revisar() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+    BEGIN
+        PERFORM FROM documentos
+        WHERE id = NEW.documento_id AND estado = 'por_revisar' AND subido_por = sujeto_actual()
+        FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE insufficient_privilege
+                USING MESSAGE = 'solo se agrega a un documento propio por revisar';
+        END IF;
+        RETURN NEW;
+    END
+    $$;
 
-CREATE POLICY agregar ON pruebas FOR INSERT TO cerebro_app
-    WITH CHECK (EXISTS (
-        SELECT FROM documentos d
-        WHERE d.id = pruebas.documento_id
-          AND d.subido_por = (SELECT sujeto_actual()) AND d.estado = 'por_revisar'
-    ));
+CREATE TRIGGER exigir_por_revisar BEFORE INSERT ON versiones
+    FOR EACH ROW WHEN (current_user = 'cerebro_app') EXECUTE FUNCTION exigir_por_revisar();
+CREATE TRIGGER exigir_por_revisar BEFORE INSERT ON fragmentos
+    FOR EACH ROW WHEN (current_user = 'cerebro_app') EXECUTE FUNCTION exigir_por_revisar();
 
 -- Administración y registro: sin acceso para el lector ni la aplicación.
 

@@ -3,6 +3,7 @@
 mod comun;
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use cerebro::config::Usuario;
 use cerebro::db::Bases;
@@ -51,7 +52,11 @@ async fn cambiar_estado(b: &BasePrueba, documento: Uuid, estado: &str) {
 }
 
 fn codigo<T>(resultado: sqlx::Result<T>) -> Option<String> {
-    let error = resultado.err()?;
+    codigo_de(&resultado)
+}
+
+fn codigo_de<T>(resultado: &sqlx::Result<T>) -> Option<String> {
+    let error = resultado.as_ref().err()?;
     Some(error.as_database_error()?.code()?.into_owned())
 }
 
@@ -108,6 +113,9 @@ async fn una_ia_externa_no_ve_ni_lo_suyo_si_es_solo_ia_local() {
         .unwrap();
 
     assert_eq!(titulos(&b, e.ia_ventas).await, ["Cotización Norte"]);
+    let mut tx = b.bases.escribir_como(e.ia_ventas).await.unwrap();
+    let agregar = insertar_version(&mut tx, nota).await;
+    assert_eq!(codigo(agregar).as_deref(), Some(SIN_PERMISO));
 }
 
 /// El contenido y el grafo no muestran nada de un documento que no se puede ver.
@@ -241,6 +249,8 @@ async fn app_no_se_da_permisos() {
             "documento_areas",
             "nodos",
             "conexiones",
+            "menciones",
+            "pruebas",
             "nodo_identificadores",
             "auditoria",
         ] {
@@ -258,7 +268,13 @@ async fn cada_usuario_tiene_solo_sus_concesiones() {
     let b = base_de_prueba().await;
 
     let concesiones: Vec<String> = sqlx::query_scalar(
-        "SELECT format('%s %s %s', rol, c.relname, string_agg(p, ',' ORDER BY p))
+        "SELECT format('%s %s %s', rol, c.relname, string_agg(
+                    CASE WHEN has_table_privilege(rol, c.oid, p) THEN p
+                         ELSE format('%s(%s)', p, (
+                             SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a
+                             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                               AND has_column_privilege(rol, c.oid, a.attnum, p)))
+                    END, ' ' ORDER BY p))
          FROM unnest(ARRAY['cerebro_app', 'cerebro_auditor', 'cerebro_gestor', 'cerebro_lector'])
                   AS rol,
               pg_class c,
@@ -279,22 +295,22 @@ async fn cada_usuario_tiene_solo_sus_concesiones() {
         concesiones,
         [
             "cerebro_app conexiones SELECT",
-            "cerebro_app documentos INSERT,SELECT",
-            "cerebro_app fragmentos INSERT,SELECT",
-            "cerebro_app menciones INSERT,SELECT",
-            "cerebro_app nodos SELECT",
-            "cerebro_app pruebas INSERT,SELECT",
-            "cerebro_app versiones INSERT,SELECT",
-            "cerebro_auditor auditoria INSERT",
-            "cerebro_gestor areas DELETE,INSERT,SELECT,UPDATE",
-            "cerebro_gestor sujeto_areas DELETE,INSERT,SELECT,UPDATE",
-            "cerebro_gestor sujetos DELETE,INSERT,SELECT,UPDATE",
-            "cerebro_gestor tokens DELETE,INSERT,SELECT,UPDATE",
+            "cerebro_app documentos INSERT SELECT",
+            "cerebro_app fragmentos INSERT SELECT",
+            "cerebro_app menciones SELECT",
+            "cerebro_app nodos SELECT(id,tipo)",
+            "cerebro_app pruebas SELECT",
+            "cerebro_app versiones INSERT SELECT",
+            "cerebro_auditor auditoria INSERT(id,sujeto_id,accion,resultado,detalle)",
+            "cerebro_gestor areas DELETE INSERT SELECT UPDATE",
+            "cerebro_gestor sujeto_areas DELETE INSERT SELECT UPDATE",
+            "cerebro_gestor sujetos DELETE INSERT SELECT UPDATE",
+            "cerebro_gestor tokens DELETE INSERT SELECT UPDATE",
             "cerebro_lector conexiones SELECT",
             "cerebro_lector documentos SELECT",
             "cerebro_lector fragmentos SELECT",
             "cerebro_lector menciones SELECT",
-            "cerebro_lector nodos SELECT",
+            "cerebro_lector nodos SELECT(id,tipo)",
             "cerebro_lector pruebas SELECT",
             "cerebro_lector versiones SELECT",
         ]
@@ -364,42 +380,6 @@ async fn insertar_fragmento(
     Ok(id)
 }
 
-async fn insertar_mencion(
-    conexion: &mut PgConnection,
-    documento: Uuid,
-    fragmento: Uuid,
-    nodo: Uuid,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
-         VALUES ($1, $2, $3, 'otro nombre')",
-    )
-    .bind(nodo)
-    .bind(fragmento)
-    .bind(documento)
-    .execute(conexion)
-    .await?;
-    Ok(())
-}
-
-async fn insertar_prueba(
-    conexion: &mut PgConnection,
-    documento: Uuid,
-    fragmento: Uuid,
-    conexion_id: Uuid,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
-         VALUES ($1, $2, $3, 'ia')",
-    )
-    .bind(conexion_id)
-    .bind(fragmento)
-    .bind(documento)
-    .execute(conexion)
-    .await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn app_agrega_a_un_documento_propio_por_revisar() {
     let b = base_de_prueba().await;
@@ -413,12 +393,6 @@ async fn app_agrega_a_un_documento_propio_por_revisar() {
             .unwrap();
         let version = insertar_version(&mut tx, documento).await.unwrap();
         let fragmento = insertar_fragmento(&mut tx, documento, version, 0)
-            .await
-            .unwrap();
-        insertar_mencion(&mut tx, documento, fragmento, e.nodo_comun)
-            .await
-            .unwrap();
-        insertar_prueba(&mut tx, documento, fragmento, e.conexion_comun)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -459,45 +433,212 @@ async fn app_solo_da_de_alta_a_su_nombre_y_por_revisar() {
     assert_eq!(codigo(sin_sujeto).as_deref(), Some(SIN_PERMISO));
 }
 
-/// Vale para lo ajeno, lo propio ya publicado y lo que no existe, con el mismo error.
+/// Vale para lo ajeno, lo propio ya publicado y lo que no existe, con el mismo error:
+/// una diferencia revelaría que el documento ajeno existe.
 #[tokio::test]
 async fn app_no_inserta_en_documento_ajeno() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
-    let inexistente = Documento {
-        id: Uuid::new_v4(),
-        version: Uuid::new_v4(),
-        fragmento: Uuid::new_v4(),
-        nodo: e.cotizacion.nodo,
-        conexion: e.cotizacion.conexion,
-    };
     let nota_de_luis = subir_nota(&b.bases, e.luis_ventas).await.unwrap();
-    let por_revisar_ajeno = Documento {
-        id: nota_de_luis,
-        ..inexistente
-    };
+    let documentos = [
+        (e.factura.id, e.factura.version),
+        (e.sueldos.id, e.sueldos.version),
+        (e.cotizacion.id, e.cotizacion.version),
+        (e.plan.id, e.plan.version),
+        (nota_de_luis, Uuid::new_v4()),
+        (Uuid::new_v4(), Uuid::new_v4()),
+    ];
 
-    for sujeto in [e.ana_ventas, e.ia_ventas, e.dueno] {
-        for d in [
-            &e.factura,
-            &e.sueldos,
-            &e.cotizacion,
-            &e.plan,
-            &por_revisar_ajeno,
-            &inexistente,
-        ] {
-            for tabla in ["versiones", "fragmentos", "menciones", "pruebas"] {
+    for tabla in ["versiones", "fragmentos"] {
+        let mut errores = BTreeSet::new();
+        for sujeto in [e.ana_ventas, e.ia_ventas, e.dueno] {
+            for (documento, version) in documentos {
                 let mut tx = b.bases.escribir_como(sujeto).await.unwrap();
                 let resultado = match tabla {
-                    "versiones" => insertar_version(&mut tx, d.id).await.map(drop),
-                    "fragmentos" => insertar_fragmento(&mut tx, d.id, d.version, 1)
-                        .await
-                        .map(drop),
-                    "menciones" => insertar_mencion(&mut tx, d.id, d.fragmento, d.nodo).await,
-                    _ => insertar_prueba(&mut tx, d.id, d.fragmento, d.conexion).await,
+                    "versiones" => insertar_version(&mut tx, documento).await,
+                    _ => insertar_fragmento(&mut tx, documento, version, 0).await,
                 };
-                assert_eq!(codigo(resultado).as_deref(), Some(SIN_PERMISO), "{tabla}");
+                assert_eq!(codigo_de(&resultado).as_deref(), Some(SIN_PERMISO));
+                errores.insert(resultado.unwrap_err().to_string());
             }
+        }
+        assert_eq!(errores.len(), 1, "{tabla}: {errores:?}");
+    }
+}
+
+/// Una versión ajena no revela cuántos fragmentos tiene.
+#[tokio::test]
+async fn una_version_ajena_da_el_mismo_error_exista_o_no_el_lugar() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let nota = subir_nota(&b.bases, e.ana_ventas).await.unwrap();
+
+    let mut errores = Vec::new();
+    for (version, orden) in [
+        (e.sueldos.version, 0),
+        (e.sueldos.version, 1),
+        (Uuid::new_v4(), 0),
+    ] {
+        let mut tx = b.bases.escribir_como(e.ana_ventas).await.unwrap();
+        errores.push(codigo(
+            insertar_fragmento(&mut tx, nota, version, orden).await,
+        ));
+    }
+
+    let llave_foranea = Some("23503".to_owned());
+    assert_eq!(errores, [&llave_foranea; 3].map(Clone::clone));
+}
+
+/// `documento_id` está en las llaves del grafo solo para no filtrar datos ajenos:
+/// una fila válida sigue sin poder repetirse.
+#[tokio::test]
+async fn el_grafo_no_acepta_filas_repetidas() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+
+    for (documento, esperado) in [(e.sueldos.id, "23505"), (e.factura.id, "23503")] {
+        let mencion = sqlx::query(
+            "INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
+             VALUES ($1, $2, $3, 'común')",
+        )
+        .bind(e.nodo_comun)
+        .bind(e.sueldos.fragmento)
+        .bind(documento)
+        .execute(&b.propietario)
+        .await;
+        assert_eq!(codigo(mencion).as_deref(), Some(esperado));
+
+        let prueba = sqlx::query(
+            "INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
+             VALUES ($1, $2, $3, 'regla')",
+        )
+        .bind(e.conexion_comun)
+        .bind(e.sueldos.fragmento)
+        .bind(documento)
+        .execute(&b.propietario)
+        .await;
+        assert_eq!(codigo(prueba).as_deref(), Some(esperado));
+    }
+}
+
+/// Lo que llega mientras alguien confirma el documento no se publica sin revisar.
+#[tokio::test]
+async fn nada_se_agrega_mientras_se_confirma() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+
+    for tabla in ["versiones", "fragmentos"] {
+        let nota = Uuid::new_v4();
+        let mut tx = b.bases.escribir_como(e.ia_ventas).await.unwrap();
+        insertar_documento(&mut tx, nota, e.ia_ventas, "por_revisar")
+            .await
+            .unwrap();
+        let version = if tabla == "fragmentos" {
+            insertar_version(&mut tx, nota).await.unwrap()
+        } else {
+            Uuid::nil()
+        };
+        tx.commit().await.unwrap();
+
+        let mut confirmacion = b.propietario.begin().await.unwrap();
+        sqlx::query("UPDATE documentos SET estado = 'listo' WHERE id = $1")
+            .bind(nota)
+            .execute(&mut *confirmacion)
+            .await
+            .unwrap();
+        let mut tardia = b.bases.escribir_como(e.ia_ventas).await.unwrap();
+        let conexion: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tardia)
+            .await
+            .unwrap();
+
+        let agregar = async {
+            match tabla {
+                "versiones" => insertar_version(&mut tardia, nota).await,
+                _ => insertar_fragmento(&mut tardia, nota, version, 0).await,
+            }
+        };
+        let confirmar = async {
+            esperar_bloqueo(&b.propietario, conexion).await;
+            confirmacion.commit().await.unwrap();
+        };
+        let (resultado, ()) = tokio::join!(agregar, confirmar);
+
+        assert_eq!(codigo(resultado).as_deref(), Some(SIN_PERMISO), "{tabla}");
+    }
+}
+
+/// Vuelve cuando esa conexión espera a otra o, si nunca espera, a los 2 segundos.
+async fn esperar_bloqueo(reserva: &PgPool, conexion: i32) {
+    for _ in 0..100 {
+        let espera: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+            .bind(conexion)
+            .fetch_one(reserva)
+            .await
+            .unwrap();
+        if espera {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `unido_a` revelaría el id de un nodo que quizá solo aparece en otra área.
+#[tokio::test]
+async fn nadie_lee_a_que_nodo_se_unio_otro() {
+    let b = base_de_prueba().await;
+
+    for reserva in [&b.bases.lector, &b.bases.app] {
+        let resultado = sqlx::query("SELECT unido_a FROM nodos")
+            .execute(reserva)
+            .await;
+        assert_eq!(codigo(resultado).as_deref(), Some(SIN_PERMISO));
+    }
+}
+
+/// `EXPLAIN` estima con los valores frecuentes de toda la tabla, también los ajenos.
+#[tokio::test]
+async fn las_estadisticas_no_guardan_contenido() {
+    let b = base_de_prueba().await;
+    empresa(&b).await;
+    sqlx::query("ANALYZE")
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+
+    let con_estadisticas: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attrelid::regclass || '.' || a.attname
+         FROM pg_statistic s
+         JOIN pg_attribute a ON a.attrelid = s.starelid AND a.attnum = s.staattnum
+         WHERE a.attrelid::regclass::text || '.' || a.attname = ANY ($1)",
+    )
+    .bind([
+        "conexiones.tipo",
+        "documentos.titulo",
+        "menciones.nombre_visto",
+        "nodos.tipo",
+        "versiones.huella",
+    ])
+    .fetch_all(&mut b.administrador().await)
+    .await
+    .unwrap();
+
+    assert_eq!(con_estadisticas, [""; 0]);
+}
+
+/// PostgreSQL deja a todos crear objetos grandes, que no pasan por ninguna tabla.
+#[tokio::test]
+async fn nadie_crea_objetos_grandes() {
+    let b = base_de_prueba().await;
+
+    for reserva in [&b.bases.lector, &b.bases.app] {
+        for orden in [
+            "SELECT lo_create(0)",
+            "SELECT lo_creat(-1)",
+            "SELECT lo_from_bytea(0, 'x')",
+        ] {
+            let resultado = sqlx::query(orden).execute(reserva).await;
+            assert_eq!(codigo(resultado).as_deref(), Some(SIN_PERMISO), "{orden}");
         }
     }
 }
@@ -539,6 +680,15 @@ async fn gestor_administra_y_auditor_solo_agrega() {
     .execute(&mut auditor)
     .await
     .unwrap();
+
+    // La hora la pone la base: así el registro no se puede fechar a conveniencia.
+    let con_hora = sqlx::query(
+        "INSERT INTO auditoria (id, accion, resultado, momento) VALUES ($1, 'a', 'b', now())",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&mut auditor)
+    .await;
+    assert_eq!(codigo(con_hora).as_deref(), Some(SIN_PERMISO));
 }
 
 /// Sin RLS, una concesión mostraría la tabla entera. Una vista tampoco la aplica
@@ -547,6 +697,20 @@ async fn gestor_administra_y_auditor_solo_agrega() {
 async fn toda_tabla_tiene_rls() {
     let b = base_de_prueba().await;
 
+    let todas: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT relname::text, relrowsecurity FROM pg_class
+         WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
+           AND relname <> '_sqlx_migrations'",
+    )
+    .fetch_all(&b.propietario)
+    .await
+    .unwrap();
+    assert!(todas.len() >= 14, "solo se encontraron {todas:?}");
+    for (tabla, protegida) in todas {
+        assert!(protegida, "{tabla} no tiene RLS");
+    }
+
+    // Lo que se concede, en cualquier esquema y también si es una vista.
     let tablas: Vec<(String, bool)> = sqlx::query_as(
         "SELECT c.oid::regclass::text, c.relrowsecurity AND c.relkind IN ('r', 'p')
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -659,6 +823,13 @@ async fn el_sujeto_no_pasa_a_otra_transaccion() {
         tx.commit().await.unwrap();
         assert_eq!(vistos, esperados);
         conexiones.insert(conexion);
+
+        let restante: String =
+            sqlx::query_scalar("SELECT coalesce(current_setting('cerebro.sujeto', true), '')")
+                .fetch_one(&bases.lector)
+                .await
+                .unwrap();
+        assert_eq!(restante, "");
     }
     assert_eq!(conexiones.len(), 1);
 }
@@ -730,9 +901,7 @@ async fn la_visibilidad_se_calcula_una_vez_por_consulta() {
     ] {
         // Solo un administrador puede activar la cuenta de llamadas, que se acumula
         // en la sesión: por eso cada tabla usa su propia conexión.
-        let mut conexion = PgConnection::connect_with(&b.config.conexion(Usuario::Admin).unwrap())
-            .await
-            .unwrap();
+        let mut conexion = b.administrador().await;
         sqlx::raw_sql("SET track_functions = 'all'; SET ROLE cerebro_lector; BEGIN;")
             .execute(&mut conexion)
             .await

@@ -10,6 +10,7 @@ use comun::{base_de_prueba, base_vacia};
 use futures_util::future::join_all;
 use sqlx::{Connection, PgConnection};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn salud_responde_ok() {
@@ -28,7 +29,8 @@ async fn salud_responde_ok() {
 #[tokio::test]
 async fn preparar_dos_veces_no_falla() {
     let b = base_de_prueba().await;
-    sqlx::query("INSERT INTO areas (id, nombre) VALUES (gen_random_uuid(), 'ventas')")
+    sqlx::query("INSERT INTO areas (id, nombre) VALUES ($1, 'ventas')")
+        .bind(Uuid::new_v4())
         .execute(&b.propietario)
         .await
         .unwrap();
@@ -56,7 +58,8 @@ async fn seis_bases_en_paralelo_no_chocan() {
 
     let nombres: HashSet<&str> = bases.iter().map(|b| b.config.base.as_str()).collect();
     assert_eq!(nombres.len(), 6);
-    sqlx::query("INSERT INTO areas (id, nombre) VALUES (gen_random_uuid(), 'ventas')")
+    sqlx::query("INSERT INTO areas (id, nombre) VALUES ($1, 'ventas')")
+        .bind(Uuid::new_v4())
         .execute(&bases[0].propietario)
         .await
         .unwrap();
@@ -131,9 +134,10 @@ async fn no_hay_dos_fragmentos_en_el_mismo_lugar() {
     let agregar = || {
         sqlx::query(
             "INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
-             VALUES (gen_random_uuid(), '00000000-0000-4000-8000-000000000003',
+             VALUES ($1, '00000000-0000-4000-8000-000000000003',
                      '00000000-0000-4000-8000-000000000002', 0, '{}', 'hola')",
         )
+        .bind(Uuid::new_v4())
         .execute(&b.propietario)
     };
     agregar().await.unwrap();

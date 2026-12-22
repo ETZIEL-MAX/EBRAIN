@@ -92,6 +92,9 @@ pub async fn migrar(config: &Config) -> anyhow::Result<()> {
              EXECUTE format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
          END $$;
          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+         -- Los objetos grandes se guardan fuera de las tablas y PostgreSQL deja a todos crearlos.
+         REVOKE EXECUTE ON FUNCTION lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea)
+             FROM PUBLIC;
          SET ROLE cerebro_propietario;",
     )
     .execute(&mut admin)

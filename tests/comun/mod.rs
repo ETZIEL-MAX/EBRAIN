@@ -46,6 +46,15 @@ pub struct BasePrueba {
     _plantilla: Arc<BaseTemporal>,
 }
 
+impl BasePrueba {
+    /// Entra como administrador, para leer catálogos que nadie más puede ver.
+    pub async fn administrador(&self) -> PgConnection {
+        PgConnection::connect_with(&self.config.conexion(Usuario::Admin).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
 pub async fn base_de_prueba() -> BasePrueba {
     let plantilla = plantilla().await;
     let temporal = BaseTemporal::crear(Some(&plantilla.nombre)).await;

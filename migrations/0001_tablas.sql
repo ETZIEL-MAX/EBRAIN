@@ -91,7 +91,9 @@ CREATE TABLE fragmentos (
                      || to_tsvector('spanish', sin_acentos(texto))
                  ) STORED,
     UNIQUE (id, documento_id),
-    UNIQUE (version_id, orden),
+    -- documento_id no cambia qué se repite, porque la versión ya lo determina. Sin él,
+    -- el error de duplicado revelaría qué tiene una versión ajena.
+    UNIQUE (version_id, orden, documento_id),
     FOREIGN KEY (version_id, documento_id) REFERENCES versiones (id, documento_id)
 );
 CREATE INDEX ON fragmentos (documento_id);
@@ -118,7 +120,8 @@ CREATE TABLE menciones (
     fragmento_id uuid NOT NULL,
     documento_id uuid NOT NULL,
     nombre_visto text NOT NULL,
-    PRIMARY KEY (nodo_id, fragmento_id, nombre_visto),
+    -- documento_id, por lo mismo que en fragmentos. Igual en pruebas.
+    PRIMARY KEY (nodo_id, fragmento_id, nombre_visto, documento_id),
     FOREIGN KEY (fragmento_id, documento_id) REFERENCES fragmentos (id, documento_id)
 );
 CREATE INDEX ON menciones (fragmento_id);
@@ -137,7 +140,7 @@ CREATE TABLE pruebas (
     fragmento_id uuid NOT NULL,
     documento_id uuid NOT NULL,
     metodo       text NOT NULL CHECK (metodo IN ('regla', 'ia')),
-    PRIMARY KEY (conexion_id, fragmento_id, metodo),
+    PRIMARY KEY (conexion_id, fragmento_id, metodo, documento_id),
     FOREIGN KEY (fragmento_id, documento_id) REFERENCES fragmentos (id, documento_id)
 );
 CREATE INDEX ON pruebas (fragmento_id);
