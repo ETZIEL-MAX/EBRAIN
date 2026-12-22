@@ -1,12 +1,15 @@
 //! Rutas HTTP.
 
-use axum::extract::State;
+use axum::extract::{FromRef, FromRequestParts, State};
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use crate::db::Bases;
 use crate::error::ErrorApi;
+use crate::sesion::{self, ErrorSesion, Sesion};
 
 pub fn rutas(bases: Bases) -> Router {
     Router::new()
@@ -19,12 +22,28 @@ async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
     sqlx::query("SELECT 1")
         .execute(&bases.lector)
         .await
-        .map_err(|causa| {
-            // La causa es para quien administra; quien pregunta solo recibe el aviso.
-            eprintln!("La revisión de salud falló: {causa}");
-            ErrorApi::BaseCaida
-        })?;
+        .map_err(|causa| ErrorApi::base_caida("La revisión de salud", &causa))?;
     Ok(Json(json!({ "estado": "ok" })))
+}
+
+/// Una ruta que recibe `Sesion` exige un token vigente.
+impl<S> FromRequestParts<S> for Sesion
+where
+    Bases: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ErrorApi;
+
+    async fn from_request_parts(partes: &mut Parts, estado: &S) -> Result<Self, ErrorApi> {
+        let token = partes
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|valor| valor.to_str().ok()?.split_once(' '))
+            .filter(|(esquema, _)| esquema.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token)
+            .ok_or(ErrorSesion::Invalido)?;
+        Ok(sesion::validar(&Bases::from_ref(estado), token).await?)
+    }
 }
 
 #[cfg(test)]
@@ -55,8 +74,15 @@ mod tests {
     }
 
     async fn pedir(ruta: &str) -> (u16, String) {
-        let respuesta = rutas(bases_caidas())
-            .oneshot(Request::get(ruta).body(Body::empty()).unwrap())
+        // «/privada» solo existe aquí, para probar qué pasa al pedir la sesión.
+        let rutas = rutas(bases_caidas()).merge(
+            Router::new()
+                .route("/privada", get(async |_: Sesion| ()))
+                .with_state(bases_caidas()),
+        );
+        let peticion = Request::get(ruta).header(AUTHORIZATION, "Bearer crb_x");
+        let respuesta = rutas
+            .oneshot(peticion.body(Body::empty()).unwrap())
             .await
             .unwrap();
         let codigo = respuesta.status().as_u16();
@@ -71,11 +97,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn salud_avisa_si_la_base_no_responde() {
+    async fn sin_base_se_avisa_en_vez_de_rechazar_el_token() {
         let esperado = (
             503,
             r#"{"error":"La base de datos no responde."}"#.to_owned(),
         );
         assert_eq!(pedir("/salud").await, esperado);
+        assert_eq!(pedir("/privada").await, esperado);
     }
 }

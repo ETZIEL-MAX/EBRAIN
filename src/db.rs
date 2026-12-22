@@ -58,7 +58,7 @@ async fn fijar_sujeto(tx: &mut Transaction<'_, Postgres>, sujeto: Uuid) -> sqlx:
     Ok(())
 }
 
-async fn reserva(config: &Config, usuario: Usuario) -> anyhow::Result<PgPool> {
+pub(crate) async fn reserva(config: &Config, usuario: Usuario) -> anyhow::Result<PgPool> {
     PgPoolOptions::new()
         .max_connections(config.conexiones_por_reserva)
         .acquire_timeout(Duration::from_secs(5))

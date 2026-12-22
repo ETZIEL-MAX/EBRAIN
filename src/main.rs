@@ -3,18 +3,40 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use cerebro::administracion::{Administracion, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
 use cerebro::db::Bases;
 use cerebro::{api, preparar};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
 
 const AYUDA: &str = "\
 Uso: cerebro <comando>
 
   preparar   Crea o actualiza los usuarios de base y las tablas
   servir     Atiende la API
-  salud      Comprueba que el servidor responda";
+  salud      Comprueba que el servidor responda
+
+Administración:
+
+  iniciar --dueno <nombre>
+      Crea al dueño. Solo funciona si todavía no hay uno
+  area crear <nombre> [--restringida] [--solo-ia-local]
+  area asignar <sujeto> <área> [--responsable]
+      Sin --responsable, el sujeto solo puede leer
+  area quitar <sujeto> <área>
+  area lista
+  sujeto persona <nombre>
+  sujeto ia <nombre> [--local]
+      Sin --local, la IA se trata como externa
+  sujeto lista
+  token crear <sujeto> --dias <número> [--puede-subir]
+      Muestra el token una sola vez
+  token revocar <identificador del token>
+  token lista
+
+Los sujetos y las áreas se indican con su identificador, que aparece en las listas.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -40,8 +62,116 @@ async fn ejecutar() -> anyhow::Result<()> {
         }
         ["servir"] => servir(&Config::desde_entorno()?).await,
         ["salud"] => salud(Config::desde_entorno()?.escucha).await,
-        _ => bail!("comando no reconocido\n\n{AYUDA}"),
+        ["iniciar" | "area" | "sujeto" | "token", ..] => administrar(&argumentos).await,
+        _ => no_reconocido(),
     }
+}
+
+/// No repite lo escrito: podría incluir un token.
+fn no_reconocido<T>() -> anyhow::Result<T> {
+    bail!("comando no reconocido\n\n{AYUDA}")
+}
+
+/// Por la salida normal va solo el resultado, para poder guardarlo o encadenarlo;
+/// las explicaciones van por la de errores.
+async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
+    let conectar = async || Administracion::conectar(&Config::desde_entorno()?).await;
+    match argumentos {
+        ["iniciar", "--dueno", nombre] => {
+            println!("{}", conectar().await?.iniciar(nombre).await?);
+            eprintln!("Dueño creado. Dale un token con «cerebro token crear».");
+        }
+        ["area", "crear", nombre, resto @ ..] => {
+            let [restringida, solo_ia_local] =
+                opciones(resto, ["--restringida", "--solo-ia-local"])?;
+            let nueva = NuevaArea {
+                nombre,
+                restringida,
+                solo_ia_local,
+            };
+            println!("{}", conectar().await?.crear_area(nueva).await?);
+            eprintln!("Área creada.");
+        }
+        ["area", "asignar", sujeto, area, resto @ ..] => {
+            let [responsable] = opciones(resto, ["--responsable"])?;
+            let (sujeto, area) = (identificador(sujeto)?, identificador(area)?);
+            let rol = if responsable {
+                Rol::Responsable
+            } else {
+                Rol::Lector
+            };
+            conectar().await?.asignar_area(sujeto, area, rol).await?;
+            eprintln!("Área asignada.");
+        }
+        ["area", "quitar", sujeto, area] => {
+            let (sujeto, area) = (identificador(sujeto)?, identificador(area)?);
+            conectar().await?.quitar_area(sujeto, area).await?;
+            eprintln!("Área quitada.");
+        }
+        ["sujeto", "persona", nombre] => {
+            let id = conectar()
+                .await?
+                .crear_sujeto(nombre, NuevoSujeto::Persona)
+                .await?;
+            println!("{id}");
+            eprintln!("Persona creada.");
+        }
+        ["sujeto", "ia", nombre, resto @ ..] => {
+            let [local] = opciones(resto, ["--local"])?;
+            let id = conectar()
+                .await?
+                .crear_sujeto(nombre, NuevoSujeto::Ia { local })
+                .await?;
+            println!("{id}");
+            eprintln!("IA {} creada.", if local { "local" } else { "externa" });
+        }
+        ["token", "crear", sujeto, "--dias", dias, resto @ ..] => {
+            let [puede_subir] = opciones(resto, ["--puede-subir"])?;
+            let sujeto = identificador(sujeto)?;
+            let Ok(dias) = dias.parse() else {
+                bail!("después de --dias va un número de días");
+            };
+            let token = conectar()
+                .await?
+                .crear_token(sujeto, dias, puede_subir)
+                .await?;
+            println!("{token}");
+            eprintln!("Guárdalo ahora: no se puede volver a mostrar.");
+        }
+        ["token", "revocar", token] => {
+            let token = identificador(token)?;
+            conectar().await?.revocar(token).await?;
+            eprintln!("Token revocado.");
+        }
+        [cual @ ("area" | "sujeto" | "token"), "lista"] => {
+            let lista = match *cual {
+                "area" => Lista::Areas,
+                "sujeto" => Lista::Sujetos,
+                _ => Lista::Tokens,
+            };
+            for renglon in conectar().await?.listar(lista).await? {
+                println!("{renglon}");
+            }
+        }
+        _ => return no_reconocido(),
+    }
+    Ok(())
+}
+
+/// Cuáles de las opciones conocidas se dieron. Cualquier otra cosa es un error.
+fn opciones<const N: usize>(dadas: &[&str], conocidas: [&str; N]) -> anyhow::Result<[bool; N]> {
+    if dadas.iter().any(|dada| !conocidas.contains(dada)) {
+        return no_reconocido();
+    }
+    Ok(conocidas.map(|conocida| dadas.contains(&conocida)))
+}
+
+/// El error no repite el valor: es fácil pegar aquí el token en vez de su identificador.
+fn identificador(texto: &str) -> anyhow::Result<Uuid> {
+    let Ok(id) = texto.parse() else {
+        bail!("se esperaba un identificador como los que muestran las listas");
+    };
+    Ok(id)
 }
 
 async fn servir(config: &Config) -> anyhow::Result<()> {
