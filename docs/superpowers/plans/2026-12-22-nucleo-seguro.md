@@ -6,7 +6,7 @@
 
 **Architecture:** Un programa en Rust y PostgreSQL. Los permisos se aplican en PostgreSQL con seguridad por fila (RLS), según el sujeto fijado en cada transacción. Las lecturas usan un usuario de base que solo puede leer; los cambios de estado y de área pasan por funciones de la base que validan quién los pide.
 
-**Tech Stack:** Rust 2024 (1.88 o posterior), axum, sqlx, rmcp, tokio, PostgreSQL 17 con pgvector, Docker Compose.
+**Tech Stack:** Rust 2024 (1.94 o posterior), axum, sqlx, rmcp, tokio, PostgreSQL 17 con pgvector, Docker Compose.
 
 **Spec:** `CEREBRO/docs/superpowers/specs/2026-12-22-cerebro-empresa-design.md`
 
@@ -28,7 +28,7 @@ Para el bloque 2 ya queda decidido: los embeddings van en tabla aparte `(fragmen
 
 - **Ubuntu 24.04 es la plataforma principal**; Windows también debe funcionar. Nada de rutas fijas ni comandos de un solo sistema dentro del programa; `.sh` y `.sql` usan LF (`.gitattributes`).
 - Los comandos de este plan se ejecutan en Git Bash o Linux, desde `CEREBRO/`.
-- Puertos en la computadora: 8090 para el cerebro y 5433 para PostgreSQL, publicados solo en `127.0.0.1`. El 8080, el 6379 y los contenedores `carrusel*` son de otro proyecto: no se tocan.
+- Puertos en la computadora: 8090 para el cerebro y 5434 para PostgreSQL, publicados solo en `127.0.0.1`. Los demás puertos y contenedores (`carrusel*`, `vuelto*`, `relochecador*`, `wallet_marketing*`) son de otros proyectos: no se tocan.
 - Todo vive en `CEREBRO/`. Commits directos a la rama actual, sin ramas ni worktrees: `Cambio pedido por el usuario: ...`, solo con los archivos de la tarea. Nunca se versiona `.env`.
 - Solo dependencias con licencia permisiva; lo comprueba `cargo deny check licenses`. Última versión estable, fijada en `Cargo.lock`.
 - sqlx sin macros que consulten la base al compilar (`query!`, `query_as!`).
@@ -39,7 +39,7 @@ Para el bloque 2 ya queda decidido: los embeddings van en tabla aparte `(fragmen
 - `buscar` devuelve hasta 10 fichas y 1,500 tokens; `abrir_fragmento`, hasta 800. Se calcula 1 token por cada 3 caracteres.
 - En reposo, programa y PostgreSQL usan menos de 500 MB.
 - Mensajes para el usuario en español claro.
-- El equipo de desarrollo tiene unos 20 GB libres: `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`, y toda base de prueba se borra al terminar.
+- Para cuidar el disco de desarrollo: `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`, y toda base de prueba se borra al terminar.
 
 ## Review Focus
 
