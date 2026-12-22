@@ -782,6 +782,65 @@ async fn lector_no_ejecuta_funciones_de_escritura() {
     assert_eq!(escriben, [""; 0]);
 }
 
+/// Los cambios de estado y de área solo pasan por estas funciones.
+#[tokio::test]
+async fn cada_usuario_ejecuta_solo_sus_funciones() {
+    let b = base_de_prueba().await;
+
+    for (usuario, esperadas) in [
+        (
+            "cerebro_app",
+            &[
+                "a_papelera(uuid)",
+                "area_para_publicar(uuid)",
+                "cambiar_areas_documento(uuid,uuid[])",
+                "confirmar_documento(uuid,uuid[])",
+                "docs_visibles()",
+                "mi_nombre()",
+                "restaurar_documento(uuid)",
+                "sin_acentos(text)",
+                "soy_dueno()",
+                "sujeto_actual()",
+            ][..],
+        ),
+        (
+            "cerebro_lector",
+            &["docs_visibles()", "sesion_de_token(bytea)", "soy_dueno()"],
+        ),
+        ("cerebro_auditor", &[]),
+        ("cerebro_gestor", &[]),
+    ] {
+        let condicion = format!("has_function_privilege('{usuario}', p.oid, 'EXECUTE')");
+        let mut funciones = funciones_que(&b, &condicion).await;
+        funciones.sort();
+        assert_eq!(funciones, esperadas, "{usuario}");
+    }
+}
+
+/// Sin sujeto no hay documento que cambiar, exista o no.
+#[tokio::test]
+async fn sin_sujeto_no_se_cambia_ningun_documento() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+
+    for documento in [e.cotizacion.id, Uuid::new_v4()] {
+        for orden in [
+            "SELECT a_papelera($1)",
+            "SELECT restaurar_documento($1)",
+            "SELECT confirmar_documento($1, '{}')",
+            "SELECT cambiar_areas_documento($1, '{}')",
+        ] {
+            let resultado: String = sqlx::query_scalar(orden)
+                .bind(documento)
+                .fetch_one(&b.bases.app)
+                .await
+                .unwrap();
+            assert_eq!(resultado, "no_encontrado", "{orden}");
+        }
+    }
+    assert_eq!(titulos(&b, e.dueno).await.len(), 4);
+}
+
 /// Una función con los permisos de su dueño no debe obedecer al `search_path` ajeno.
 #[tokio::test]
 async fn las_funciones_con_permisos_de_su_dueno_estan_acotadas() {

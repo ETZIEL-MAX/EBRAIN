@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use cerebro::administracion::{Administracion, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
-use cerebro::db::Bases;
+use cerebro::contexto::Contexto;
 use cerebro::{api, preparar};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -186,12 +186,12 @@ fn identificador(texto: &str) -> anyhow::Result<Uuid> {
 }
 
 async fn servir(config: &Config) -> anyhow::Result<()> {
-    let bases = Bases::conectar(config).await?;
+    let contexto = Contexto::conectar(config).await?;
     let puerta = TcpListener::bind(config.escucha)
         .await
         .with_context(|| format!("no se pudo escuchar en {}", config.escucha))?;
     println!("Cerebro atendiendo en http://{}", config.escucha);
-    axum::serve(puerta, api::rutas(bases)).await?;
+    axum::serve(puerta, api::rutas(contexto)).await?;
     Ok(())
 }
 

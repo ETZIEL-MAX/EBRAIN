@@ -1,7 +1,11 @@
 pub mod administracion;
 pub mod api;
 pub mod config;
+pub mod contexto;
 pub mod db;
+pub mod documentos;
 pub mod error;
+pub mod fragmentar;
+pub mod originales;
 pub mod preparar;
 pub mod sesion;

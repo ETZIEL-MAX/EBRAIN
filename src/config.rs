@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::anyhow;
@@ -54,6 +55,8 @@ pub struct Config {
     pub puerto: u16,
     pub base: String,
     pub escucha: SocketAddr,
+    /// Carpeta donde se guardan los archivos originales.
+    pub datos: PathBuf,
     pub conexiones_por_reserva: u32,
     claves: HashMap<Usuario, String>,
 }
@@ -77,6 +80,7 @@ impl Config {
                 "CEREBRO_ESCUCHA",
                 &texto("CEREBRO_ESCUCHA", "127.0.0.1:8090"),
             )?,
+            datos: texto("CEREBRO_DATOS", "datos").into(),
             conexiones_por_reserva: 5,
             claves: Usuario::TODOS
                 .into_iter()
@@ -144,6 +148,7 @@ mod tests {
 
         assert_eq!(config.puerto, 5434);
         assert_eq!(config.escucha.to_string(), "127.0.0.1:8090");
+        assert_eq!(config.datos, PathBuf::from("datos"));
     }
 
     #[test]

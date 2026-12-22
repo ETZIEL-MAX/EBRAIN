@@ -8,12 +8,14 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
 
 use cerebro::config::{Config, Usuario};
+use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
+use cerebro::originales::Originales;
 use cerebro::preparar;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -42,11 +44,19 @@ pub struct BasePrueba {
     pub config: Config,
     /// Entra como `cerebro_propietario`. Solo existe en pruebas, para sembrar datos.
     pub propietario: PgPool,
+    pub carpeta: CarpetaTemporal,
     _temporal: BaseTemporal,
     _plantilla: Arc<BaseTemporal>,
 }
 
 impl BasePrueba {
+    pub fn contexto(&self) -> Contexto {
+        Contexto {
+            bases: self.bases.clone(),
+            originales: Originales::en(&self.carpeta.0),
+        }
+    }
+
     /// Entra como administrador, para leer catálogos que nadie más puede ver.
     pub async fn administrador(&self) -> PgConnection {
         PgConnection::connect_with(&self.config.conexion(Usuario::Admin).unwrap())
@@ -80,8 +90,28 @@ pub async fn base_de_prueba() -> BasePrueba {
         bases: Bases::conectar(&config).await.unwrap(),
         config,
         propietario,
+        carpeta: CarpetaTemporal::crear(),
         _temporal: temporal,
         _plantilla: plantilla,
+    }
+}
+
+/// Una carpeta que se borra al soltarse, aunque la prueba falle.
+pub struct CarpetaTemporal(pub PathBuf);
+
+impl CarpetaTemporal {
+    pub fn crear() -> Self {
+        let ruta = std::env::temp_dir().join(format!("{PREFIJO}{}", Uuid::new_v4()));
+        std::fs::create_dir(&ruta).unwrap();
+        Self(ruta)
+    }
+}
+
+impl Drop for CarpetaTemporal {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("no se pudo borrar {}: {error}", self.0.display());
+        }
     }
 }
 
@@ -349,7 +379,7 @@ pub async fn empresa(b: &BasePrueba) -> Empresa {
     }
 }
 
-async fn persona(b: &BasePrueba, nombre: &str, area: Uuid, rol: &str) -> Uuid {
+pub async fn persona(b: &BasePrueba, nombre: &str, area: Uuid, rol: &str) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO sujetos (id, tipo, nombre, externo) VALUES ($1, 'persona', $2, false)",
@@ -379,7 +409,7 @@ pub async fn ia(b: &BasePrueba, nombre: &str, externa: bool, areas: &[Uuid]) -> 
     id
 }
 
-async fn dar_area(b: &BasePrueba, sujeto: Uuid, area: Uuid, rol: &str) {
+pub async fn dar_area(b: &BasePrueba, sujeto: Uuid, area: Uuid, rol: &str) {
     sqlx::query("INSERT INTO sujeto_areas (sujeto_id, area_id, rol) VALUES ($1, $2, $3)")
         .bind(sujeto)
         .bind(area)

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use cerebro::config::{Config, Usuario};
+use cerebro::contexto::Contexto;
 use cerebro::{api, preparar};
 use comun::{base_de_prueba, base_vacia};
 use futures_util::future::join_all;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 async fn salud_responde_ok() {
     let b = base_de_prueba().await;
 
-    let respuesta = api::rutas(b.bases.clone())
+    let respuesta = api::rutas(b.contexto())
         .oneshot(Request::get("/salud").body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -24,6 +25,22 @@ async fn salud_responde_ok() {
     assert_eq!(respuesta.status(), StatusCode::OK);
     let cuerpo = to_bytes(respuesta.into_body(), 1024).await.unwrap();
     assert_eq!(cuerpo, r#"{"estado":"ok"}"#);
+}
+
+#[tokio::test]
+async fn el_servidor_crea_su_carpeta_o_dice_cual_no_puede_usar() {
+    let b = base_de_prueba().await;
+    let mut config = b.config.clone();
+
+    config.datos = b.carpeta.0.join("nueva").join("datos");
+    Contexto::conectar(&config).await.unwrap();
+    assert!(config.datos.is_dir());
+
+    config.datos = b.carpeta.0.join("ocupada");
+    std::fs::write(&config.datos, "").unwrap();
+    let error = Contexto::conectar(&config).await.err().unwrap();
+    let esperado = format!("no se pudo usar la carpeta {}", config.datos.display());
+    assert_eq!(error.to_string(), esperado);
 }
 
 #[tokio::test]

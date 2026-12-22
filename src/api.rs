@@ -1,21 +1,38 @@
 //! Rutas HTTP.
 
-use axum::extract::{FromRef, FromRequestParts, State};
+use axum::body::Bytes;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{
+    DefaultBodyLimit, FromRef, FromRequest, FromRequestParts, Path, Query, Request, State,
+};
+use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use crate::contexto::Contexto;
 use crate::db::Bases;
+use crate::documentos::{self, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
 use crate::sesion::{self, ErrorSesion, Sesion};
 
-pub fn rutas(bases: Bases) -> Router {
+pub fn rutas(contexto: Contexto) -> Router {
     Router::new()
         .route("/salud", get(salud))
+        .route(
+            "/api/documentos",
+            post(subir).layer(DefaultBodyLimit::max(TAMANO_MAXIMO)),
+        )
+        .route("/api/documentos/{id}/confirmar", post(confirmar))
+        .route("/api/documentos/{id}/areas", post(cambiar_areas))
+        .route("/api/documentos/{id}/papelera", post(a_papelera))
+        .route("/api/documentos/{id}/restaurar", post(restaurar))
         .fallback(async || ErrorApi::NoEncontrado)
-        .with_state(bases)
+        .with_state(contexto)
 }
 
 async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
@@ -24,6 +41,98 @@ async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
         .await
         .map_err(|causa| ErrorApi::base_caida("La revisión de salud", &causa))?;
     Ok(Json(json!({ "estado": "ok" })))
+}
+
+#[derive(Deserialize)]
+struct DatosDeSubida {
+    /// Si falta, la respuesta es la misma que si está vacío.
+    #[serde(default)]
+    titulo: String,
+    area: Option<Uuid>,
+}
+
+/// El cuerpo de la petición es el contenido del archivo, sin envoltura.
+async fn subir(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    datos: Result<Query<DatosDeSubida>, QueryRejection>,
+    peticion: Request,
+) -> Result<(StatusCode, Json<Subida>), ErrorApi> {
+    // Antes de recibir el archivo, para no gastar memoria en quien no puede subir.
+    if !sesion.puede_subir {
+        return Err(ErrorApi::SinPermiso);
+    }
+    let Query(datos) = datos.map_err(|_| ErrorApi::MalEscrita)?;
+    let bytes = Bytes::from_request(peticion, &())
+        .await
+        .map_err(|rechazo| match rechazo.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::DemasiadoGrande,
+            _ => ErrorApi::MalEscrita,
+        })?;
+    let subida =
+        documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await?;
+    let codigo = if subida.repetido {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((codigo, Json(subida)))
+}
+
+type Identificador = Result<Path<Uuid>, PathRejection>;
+
+/// Algo que no es un identificador tampoco es de ningún documento.
+fn documento(id: Identificador) -> Result<Uuid, ErrorApi> {
+    id.map(|Path(id)| id).map_err(|_| ErrorApi::NoEncontrado)
+}
+
+#[derive(Deserialize)]
+struct Areas {
+    areas: Vec<Uuid>,
+}
+
+fn areas(cuerpo: Result<Json<Areas>, JsonRejection>) -> Result<Vec<Uuid>, ErrorApi> {
+    cuerpo
+        .map(|Json(cuerpo)| cuerpo.areas)
+        .map_err(|_| ErrorApi::MalEscrita)
+}
+
+async fn confirmar(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    id: Identificador,
+    cuerpo: Result<Json<Areas>, JsonRejection>,
+) -> Result<StatusCode, ErrorApi> {
+    documentos::confirmar(&contexto, &sesion, documento(id)?, &areas(cuerpo)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cambiar_areas(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    id: Identificador,
+    cuerpo: Result<Json<Areas>, JsonRejection>,
+) -> Result<StatusCode, ErrorApi> {
+    documentos::cambiar_areas(&contexto, &sesion, documento(id)?, &areas(cuerpo)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn a_papelera(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    documentos::a_papelera(&contexto, &sesion, documento(id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restaurar(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    documentos::restaurar(&contexto, &sesion, documento(id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Una ruta que recibe `Sesion` exige un token vigente.
@@ -57,9 +166,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::originales::Originales;
 
-    /// Reservas que apuntan a un puerto donde no hay nadie.
-    fn bases_caidas() -> Bases {
+    /// Con reservas que apuntan a un puerto donde no hay nadie.
+    fn contexto_sin_base() -> Contexto {
         let reserva = PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(100))
             .connect_lazy_with(
@@ -67,10 +177,13 @@ mod tests {
                     .host("127.0.0.1")
                     .port(1),
             );
-        Bases {
-            lector: reserva.clone(),
-            app: reserva.clone(),
-            auditor: reserva,
+        Contexto {
+            bases: Bases {
+                lector: reserva.clone(),
+                app: reserva.clone(),
+                auditor: reserva,
+            },
+            originales: Originales::en(std::path::Path::new("no-se-usa")),
         }
     }
 
@@ -80,10 +193,10 @@ mod tests {
 
     async fn pedir_con(ruta: &str, token: &str) -> (u16, String) {
         // «/privada» solo existe aquí, para probar qué pasa al pedir la sesión.
-        let rutas = rutas(bases_caidas()).merge(
+        let rutas = rutas(contexto_sin_base()).merge(
             Router::new()
                 .route("/privada", get(async |_: Sesion| ()))
-                .with_state(bases_caidas()),
+                .with_state(contexto_sin_base()),
         );
         let peticion = Request::get(ruta).header(AUTHORIZATION, format!("Bearer {token}"));
         let respuesta = rutas
