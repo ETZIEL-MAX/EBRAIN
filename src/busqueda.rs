@@ -1,0 +1,484 @@
+//! Encontrar gastando pocos tokens: primero fichas cortas y después un fragmento a la vez.
+//!
+//! El permiso se aplica dos veces: las funciones de la base (0005) solo devuelven
+//! identificadores de lo visible, y lo que hay en ellos se lee con RLS.
+
+use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::contexto::Contexto;
+use crate::sesion::{ErrorSesion, Sesion};
+
+const FICHAS_MAXIMAS: i32 = 10;
+const CONSULTA_MAXIMA: usize = 500;
+const TOKENS_POR_BUSQUEDA: usize = 1500;
+const TOKENS_POR_FRAGMENTO: usize = 800;
+const CARACTERES_POR_TOKEN: usize = 3;
+
+/// Lo que se muestra del texto y del título, en caracteres. Si las fichas no caben en el
+/// límite se prueba la medida siguiente.
+const MEDIDAS: [(usize, usize); 7] = [
+    (240, 200),
+    (200, 200),
+    (160, 200),
+    (120, 200),
+    (120, 120),
+    (80, 80),
+    // Aquí caben siempre 10, aunque JSON escriba cada carácter con dos.
+    (60, 60),
+];
+
+/// Encierran lo encontrado. Son caracteres sin significado propio; si el texto los trae, se
+/// cambian por espacios.
+const ABRE: char = '\u{e000}';
+const CIERRA: char = '\u{e001}';
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Ficha {
+    pub fragmento: Uuid,
+    pub documento: Uuid,
+    pub titulo: String,
+    pub ubicacion: String,
+    /// Una parte del texto, en un solo renglón, con lo que se buscó.
+    pub extracto: String,
+    /// El día en que se subió, en la zona horaria de la empresa.
+    pub fecha: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct FragmentoAbierto {
+    pub documento: Uuid,
+    pub titulo: String,
+    pub ubicacion: String,
+    pub fecha: String,
+    /// Dice que el texto no está completo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aviso: Option<&'static str>,
+    pub texto: String,
+}
+
+#[derive(Debug)]
+pub enum ErrorBusqueda {
+    Sesion(ErrorSesion),
+    ConsultaLarga,
+    Base(sqlx::Error),
+}
+
+impl From<ErrorSesion> for ErrorBusqueda {
+    fn from(error: ErrorSesion) -> Self {
+        Self::Sesion(error)
+    }
+}
+
+impl From<sqlx::Error> for ErrorBusqueda {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Base(error)
+    }
+}
+
+/// Se calcula igual para cualquier modelo, sin depender de ninguno.
+pub fn tokens_aprox(texto: &str) -> usize {
+    texto.chars().count().div_ceil(CARACTERES_POR_TOKEN)
+}
+
+/// Hasta 10 fichas de lo publicado que esa sesión puede ver, de la más a la menos relevante.
+/// La lista completa, ya como JSON, no pasa de 1,500 tokens.
+pub async fn buscar(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    consulta: &str,
+) -> Result<Vec<Ficha>, ErrorBusqueda> {
+    // PostgreSQL no admite el carácter nulo.
+    let consulta = consulta.replace(char::is_control, " ");
+    let consulta = consulta.trim();
+    if consulta.chars().count() > CONSULTA_MAXIMA {
+        return Err(ErrorBusqueda::ConsultaLarga);
+    }
+
+    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    // Cada forma de leer el texto encuentra palabras que la otra no: «facturación» y
+    // «facturaciones» coinciden solo con acentos; «antigüedad» y «antiguedad», solo sin ellos.
+    let filas: Vec<Fila> = sqlx::query_as(
+        "SELECT f.id AS fragmento, d.id AS documento, d.titulo, f.ubicacion::text AS ubicacion,
+                to_char(d.creado AT TIME ZONE $3, 'YYYY-MM-DD') AS fecha,
+                ts_headline('spanish', t.texto, q.palabras, $4) AS con_acentos,
+                ts_headline('espanol_sin_acentos', t.texto, q.palabras, $4) AS sin_acentos
+         FROM buscar_candidatos($1, $2) c
+         JOIN fragmentos f ON f.id = c.id
+         JOIN documentos d ON d.id = f.documento_id
+         CROSS JOIN LATERAL (SELECT translate(f.texto, $5, '  ') AS texto) t
+         CROSS JOIN (SELECT websearch_to_tsquery('spanish', $1)
+                            || websearch_to_tsquery('espanol_sin_acentos', $1) AS palabras) q
+         ORDER BY c.rango DESC, d.creado DESC, f.id",
+    )
+    .bind(consulta)
+    .bind(FICHAS_MAXIMAS)
+    .bind(&contexto.zona_horaria)
+    .bind(format!(
+        "HighlightAll=true, StartSel={ABRE}, StopSel={CIERRA}"
+    ))
+    .bind(format!("{ABRE}{CIERRA}"))
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(fichas(&filas))
+}
+
+/// Un fragmento con su fuente, o `None` si no existe, no lo puede ver, es de una versión
+/// anterior o está en la papelera. Ya como JSON, no pasa de 800 tokens.
+pub async fn abrir_fragmento(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    id: Uuid,
+) -> Result<Option<FragmentoAbierto>, ErrorBusqueda> {
+    let mut tx = contexto.bases.leer_sesion(sesion).await?;
+    let fila: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
+        "SELECT d.id, d.titulo, f.ubicacion::text,
+                to_char(d.creado AT TIME ZONE $2, 'YYYY-MM-DD'), f.texto
+         FROM fragmento_para_abrir($1) permitido (id)
+         JOIN fragmentos f ON f.id = permitido.id
+         JOIN documentos d ON d.id = f.documento_id",
+    )
+    .bind(id)
+    .bind(&contexto.zona_horaria)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(fila.map(|(documento, titulo, ubicacion, fecha, texto)| {
+        ajustar_fragmento(FragmentoAbierto {
+            documento,
+            titulo,
+            ubicacion: ubicacion_legible(&ubicacion),
+            fecha,
+            aviso: None,
+            texto,
+        })
+    }))
+}
+
+#[derive(sqlx::FromRow)]
+struct Fila {
+    fragmento: Uuid,
+    documento: Uuid,
+    titulo: String,
+    ubicacion: String,
+    fecha: String,
+    con_acentos: String,
+    sin_acentos: String,
+}
+
+fn fichas(filas: &[Fila]) -> Vec<Ficha> {
+    let textos: Vec<Marcado> = filas
+        .iter()
+        .map(|fila| Marcado::leer(&fila.con_acentos, &fila.sin_acentos))
+        .collect();
+    let con_medida = |(extracto, titulo)| -> Vec<Ficha> {
+        filas
+            .iter()
+            .zip(&textos)
+            .map(|(fila, texto)| Ficha {
+                fragmento: fila.fragmento,
+                documento: fila.documento,
+                titulo: Marcado::sin_marcas(&fila.titulo).extracto(titulo),
+                ubicacion: ubicacion_legible(&fila.ubicacion),
+                extracto: texto.extracto(extracto),
+                fecha: fila.fecha.clone(),
+            })
+            .collect()
+    };
+    let cabe = |fichas: &Vec<Ficha>| tokens_aprox(&como_json(fichas)) <= TOKENS_POR_BUSQUEDA;
+    if let Some(fichas) = MEDIDAS.into_iter().map(con_medida).find(cabe) {
+        return fichas;
+    }
+    let mut fichas = con_medida(MEDIDAS[MEDIDAS.len() - 1]);
+    while !cabe(&fichas) {
+        fichas.pop();
+    }
+    fichas
+}
+
+/// Corta el texto solo si la respuesta completa pasa del límite, y lo avisa.
+fn ajustar_fragmento(mut abierto: FragmentoAbierto) -> FragmentoAbierto {
+    if tokens_aprox(&como_json(&abierto)) <= TOKENS_POR_FRAGMENTO {
+        return abierto;
+    }
+    abierto.aviso = Some("El texto se cortó: con él, la respuesta pasa de 800 tokens.");
+    let texto: Vec<char> = std::mem::take(&mut abierto.texto).chars().collect();
+    let resto = como_json(&abierto).chars().count();
+    let mut disponible = (TOKENS_POR_FRAGMENTO * CARACTERES_POR_TOKEN).saturating_sub(resto);
+    let caben = texto
+        .iter()
+        .take_while(|c| {
+            // Sin las comillas. JSON escribe algunos caracteres con dos o con seis.
+            let ocupa = como_json(c).chars().count() - 2;
+            let cabe = ocupa <= disponible;
+            disponible = disponible.saturating_sub(ocupa);
+            cabe
+        })
+        .count();
+    abierto.texto = texto[..fin_limpio(&texto, 0, caben)].iter().collect();
+    abierto
+}
+
+fn como_json(valor: &impl Serialize) -> String {
+    serde_json::to_string(valor).expect("son textos e identificadores")
+}
+
+/// `{"renglon": 3}` queda como «renglón 3». Sin datos es la ficha del archivo.
+fn ubicacion_legible(ubicacion: &str) -> String {
+    let partes: Vec<String> = match serde_json::from_str(ubicacion) {
+        Ok(Value::Object(datos)) => datos
+            .iter()
+            .map(|(clave, valor)| match clave.as_str() {
+                "renglon" => format!("renglón {valor}"),
+                _ => format!("{clave} {valor}"),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if partes.is_empty() {
+        "ficha".to_owned()
+    } else {
+        partes.join(", ")
+    }
+}
+
+/// Un texto en un solo renglón y dónde está, en caracteres, lo encontrado.
+struct Marcado {
+    texto: Vec<char>,
+    marcas: Vec<(usize, usize)>,
+}
+
+impl Marcado {
+    /// Recibe el mismo texto marcado de dos formas.
+    fn leer(marcado: &str, otro: &str) -> Self {
+        let mut este = Self::leer_uno(marcado);
+        let otro = Self::leer_uno(otro);
+        if este.texto == otro.texto {
+            este.marcas.extend(otro.marcas);
+            este.marcas.sort_unstable();
+            este.marcas.dedup();
+        }
+        este
+    }
+
+    /// Para lo que no pasó por la base: aquí esos caracteres no marcan nada.
+    fn sin_marcas(texto: &str) -> Self {
+        Self::leer_uno(&texto.replace([ABRE, CIERRA], " "))
+    }
+
+    fn leer_uno(marcado: &str) -> Self {
+        let mut texto: Vec<char> = Vec::new();
+        let mut marcas = Vec::new();
+        let mut inicio = 0;
+        for c in marcado.chars() {
+            match c {
+                ABRE => inicio = texto.len(),
+                CIERRA => marcas.push((inicio, texto.len())),
+                c if c.is_whitespace() || c.is_control() => {
+                    if texto.last().is_some_and(|ultimo| *ultimo != ' ') {
+                        texto.push(' ');
+                    }
+                }
+                c => texto.push(c),
+            }
+        }
+        if texto.last() == Some(&' ') {
+            texto.pop();
+        }
+        Self { texto, marcas }
+    }
+
+    /// Hasta `maximo` caracteres, con «…» donde se cortó. Elige la parte con más palabras
+    /// distintas de las encontradas o, si no hay ninguna, el principio.
+    fn extracto(&self, maximo: usize) -> String {
+        if self.texto.len() <= maximo {
+            return self.texto.iter().collect();
+        }
+        let ancho = maximo - 2;
+        let (primera, ultima) = self.mejor_tramo(ancho);
+        // Un poco de lo que va antes ayuda a entender; lo que sigue suele importar más.
+        let antes = ancho.saturating_sub(ultima - primera) / 3;
+        // Cerca del final sobra lugar, así que se empieza antes.
+        let desde = primera
+            .saturating_sub(antes)
+            .min(self.texto.len().saturating_sub(ancho));
+        let inicio = inicio_limpio(&self.texto, desde, primera);
+        let limite = self.texto.len().min(inicio + ancho);
+        let fin = if limite == self.texto.len() {
+            limite
+        } else {
+            // Si lo encontrado no cabe entero, se corta.
+            let desde = if ultima <= limite { ultima } else { primera };
+            fin_limpio(&self.texto, desde, limite)
+        };
+        let mut extracto = String::new();
+        if inicio > 0 {
+            extracto.push('…');
+        }
+        extracto.extend(&self.texto[inicio..fin]);
+        if fin < self.texto.len() {
+            extracto.push('…');
+        }
+        extracto
+    }
+
+    fn mejor_tramo(&self, ancho: usize) -> (usize, usize) {
+        let mut mejor = (0, 0);
+        let mut mas = 0;
+        for (i, &(inicio, fin)) in self.marcas.iter().enumerate() {
+            let mut palabras = Vec::new();
+            let mut ultima = fin;
+            for &(otra, su_fin) in &self.marcas[i..] {
+                if su_fin > inicio + ancho {
+                    break;
+                }
+                let palabra: String = self.texto[otra..su_fin].iter().collect();
+                let palabra = palabra.to_lowercase();
+                if !palabras.contains(&palabra) {
+                    palabras.push(palabra);
+                    ultima = ultima.max(su_fin);
+                }
+            }
+            // Una palabra más larga que el extracto también cuenta: se muestra su principio.
+            let cuantas = palabras.len().max(1);
+            if cuantas > mas {
+                mas = cuantas;
+                mejor = (inicio, ultima);
+            }
+        }
+        mejor
+    }
+}
+
+/// El principio de una palabra entre `desde` y `hasta`, o `hasta` si no hay.
+fn inicio_limpio(texto: &[char], desde: usize, hasta: usize) -> usize {
+    (desde..hasta)
+        .find(|&i| i == 0 || texto[i - 1] == ' ')
+        .unwrap_or(hasta)
+}
+
+/// El último lugar para cortar entre `desde` y `hasta`: donde acaba una palabra o, si no hay,
+/// donde acaba un carácter.
+fn fin_limpio(texto: &[char], desde: usize, hasta: usize) -> usize {
+    if hasta == texto.len() {
+        return hasta;
+    }
+    // Más atrás se perdería demasiado texto por no partir una palabra.
+    let cerca = desde.max(hasta.saturating_sub(100));
+    (cerca + 1..=hasta)
+        .rev()
+        .find(|&i| texto[i].is_whitespace())
+        .or_else(|| {
+            (desde + 1..=hasta)
+                .rev()
+                .find(|&i| !parte_un_caracter(texto, i))
+        })
+        .unwrap_or(hasta)
+}
+
+/// Lo que se ve como un solo carácter puede venir en varios: una letra y su acento, o un
+/// emoji con su tono de piel.
+fn parte_un_caracter(texto: &[char], i: usize) -> bool {
+    const UNE: char = '\u{200d}';
+    texto[i - 1] == UNE
+        || matches!(
+            texto[i],
+            UNE | '\u{300}'..='\u{36f}'
+                | '\u{20e3}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{1f3fb}'..='\u{1f3ff}'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lo que va entre corchetes es lo encontrado.
+    fn extracto(texto: &str, maximo: usize) -> String {
+        let marcado = texto.replace('[', "\u{e000}").replace(']', "\u{e001}");
+        let extracto = Marcado::leer(&marcado, "").extracto(maximo);
+        assert!(extracto.chars().count() <= maximo, "{extracto}");
+        extracto
+    }
+
+    #[test]
+    fn un_token_son_tres_caracteres() {
+        for (texto, tokens) in [("", 0), ("ñ", 1), ("ñañ", 1), ("ñaña", 2)] {
+            assert_eq!(tokens_aprox(texto), tokens);
+        }
+    }
+
+    #[test]
+    fn el_extracto_va_en_un_renglon_y_corta_entre_palabras() {
+        assert_eq!(extracto(" uno\r\n\n\tdos\u{1} [tres] ", 20), "uno dos tres");
+        assert_eq!(extracto("uno dos tres cuatro", 12), "uno dos…");
+        assert_eq!(
+            extracto("uno dos tres cuatro cinco seis [siete] ocho nueve diez", 24),
+            "…seis siete ocho nueve…"
+        );
+        assert_eq!(
+            extracto("uno dos tres cuatro cinco [seis]", 12),
+            "…cinco seis"
+        );
+    }
+
+    #[test]
+    fn el_extracto_elige_donde_hay_mas_palabras_distintas() {
+        let lejos = "y ".repeat(20);
+        let texto = format!("[pago] [pago] [pago] {lejos}[pago] [enero] {lejos}[enero]");
+        let extracto = extracto(&texto, 20);
+        assert!(extracto.contains("pago enero"), "{extracto}");
+    }
+
+    #[test]
+    fn las_marcas_de_las_dos_formas_se_suman() {
+        let marcado = Marcado::leer("\u{e000}a\u{e001} b", "a \u{e000}b\u{e001}");
+        assert_eq!(marcado.marcas, [(0, 1), (2, 3)]);
+        // Si no son el mismo texto, los lugares no coinciden.
+        let marcado = Marcado::leer("\u{e000}a\u{e001} b", "\u{e000}otro\u{e001}");
+        assert_eq!(marcado.marcas, [(0, 1)]);
+    }
+
+    #[test]
+    fn un_titulo_puede_traer_los_caracteres_de_las_marcas() {
+        let titulo = format!("{} \u{e000}\u{e001}", "a".repeat(30));
+        assert_eq!(
+            Marcado::sin_marcas(&titulo).extracto(20),
+            format!("{}…", "a".repeat(18))
+        );
+    }
+
+    #[test]
+    fn el_extracto_no_parte_caracteres() {
+        // Sin espacios donde cortar.
+        for (unidad, letras) in [
+            ("o\u{301}", 2),
+            ("👍🏽", 2),
+            ("👩\u{200d}👧", 3),
+            ("❤\u{fe0f}", 2),
+        ] {
+            for maximo in 20..30 {
+                for texto in [
+                    unidad.repeat(50),
+                    format!("[{}]", unidad.repeat(50)),
+                    format!("{} [x] {}", unidad.repeat(50), unidad.repeat(50)),
+                ] {
+                    let extracto = extracto(&texto, maximo);
+                    let enteros = extracto.replace(unidad, "");
+                    assert!(
+                        enteros.chars().all(|c| "… x".contains(c)),
+                        "{unidad} ({letras}) a {maximo}: {extracto}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn la_ubicacion_se_lee() {
+        assert_eq!(ubicacion_legible(r#"{"renglon": 3}"#), "renglón 3");
+        assert_eq!(ubicacion_legible(r#"{"pagina": 2}"#), "pagina 2");
+        assert_eq!(ubicacion_legible("{}"), "ficha");
+    }
+}

@@ -809,7 +809,9 @@ async fn cada_usuario_ejecuta_solo_sus_funciones() {
         (
             "cerebro_lector",
             &[
+                "buscar_candidatos(text,integer)",
                 "docs_visibles()",
+                "fragmento_para_abrir(uuid)",
                 "sesion_de_token(bytea)",
                 "soy_dueno()",
                 "token_vigente(uuid,uuid)",

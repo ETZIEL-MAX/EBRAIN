@@ -16,6 +16,7 @@ use cerebro::config::{Config, Usuario};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::preparar;
+use cerebro::sesion::{Sesion, TipoSujeto};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::runtime::Runtime;
@@ -415,6 +416,27 @@ pub async fn dar_area(b: &BasePrueba, sujeto: Uuid, area: Uuid, rol: &str) {
         .execute(&b.propietario)
         .await
         .unwrap();
+}
+
+/// Un token vigente por sujeto, con su mismo identificador para no tener que buscarlo.
+pub async fn dar_tokens(b: &BasePrueba) {
+    sqlx::query(
+        "INSERT INTO tokens (id, sujeto_id, hash, vence, puede_subir)
+         SELECT id, id, uuid_send(id), now() + interval '1 day', true FROM sujetos
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+}
+
+pub fn sesion(sujeto: Uuid) -> Sesion {
+    Sesion {
+        sujeto,
+        token: sujeto,
+        tipo: TipoSujeto::Persona,
+        puede_subir: true,
+    }
 }
 
 async fn publicar(

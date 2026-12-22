@@ -17,7 +17,7 @@ use cerebro::documentos::{
 };
 use cerebro::originales::Originales;
 use cerebro::sesion::{ErrorSesion, Sesion, TipoSujeto};
-use comun::{BasePrueba, Empresa, base_de_prueba, dar_area};
+use comun::{BasePrueba, Empresa, base_de_prueba, dar_area, dar_tokens, sesion};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -43,27 +43,6 @@ async fn ia(b: &BasePrueba, nombre: &str, externa: bool) -> Uuid {
     let id = comun::ia(b, nombre, externa, &[]).await;
     dar_tokens(b).await;
     id
-}
-
-/// Un token vigente por sujeto, con su mismo identificador para no tener que buscarlo.
-async fn dar_tokens(b: &BasePrueba) {
-    sqlx::query(
-        "INSERT INTO tokens (id, sujeto_id, hash, vence, puede_subir)
-         SELECT id, id, uuid_send(id), now() + interval '1 day', true FROM sujetos
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .execute(&b.propietario)
-    .await
-    .unwrap();
-}
-
-fn sesion(sujeto: Uuid) -> Sesion {
-    Sesion {
-        sujeto,
-        token: sujeto,
-        tipo: TipoSujeto::Persona,
-        puede_subir: true,
-    }
 }
 
 fn sesion_de_ia(sujeto: Uuid) -> Sesion {

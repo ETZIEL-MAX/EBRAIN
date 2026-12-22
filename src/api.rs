@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::busqueda::{self, Ficha, FragmentoAbierto};
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
@@ -42,6 +43,8 @@ pub fn rutas(contexto: Contexto) -> Router {
         )
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
+        .route("/api/buscar", get(buscar))
+        .route("/api/fragmentos/{id}", get(abrir_fragmento))
         .fallback(async || ErrorApi::NoEncontrado)
         .with_state(contexto)
 }
@@ -109,8 +112,8 @@ async fn a_tiempo<T>(espera: Duration, lectura: impl Future<Output = T>) -> Resu
 
 type Identificador = Result<Path<Uuid>, PathRejection>;
 
-/// Algo que no es un identificador tampoco es de ningún documento.
-fn documento(id: Identificador) -> Result<Uuid, ErrorApi> {
+/// Algo que no es un identificador tampoco es de nada que exista.
+fn identificador(id: Identificador) -> Result<Uuid, ErrorApi> {
     id.map(|Path(id)| id).map_err(|_| ErrorApi::NoEncontrado)
 }
 
@@ -137,7 +140,7 @@ async fn confirmar(
     id: Identificador,
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
-    let documento = documento(id)?;
+    let documento = identificador(id)?;
     let areas = areas(&contexto, peticion).await?;
     documentos::confirmar(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -149,7 +152,7 @@ async fn cambiar_areas(
     id: Identificador,
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
-    let documento = documento(id)?;
+    let documento = identificador(id)?;
     let areas = areas(&contexto, peticion).await?;
     documentos::cambiar_areas(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -160,7 +163,7 @@ async fn a_papelera(
     sesion: Sesion,
     id: Identificador,
 ) -> Result<StatusCode, ErrorApi> {
-    documentos::a_papelera(&contexto, &sesion, documento(id)?).await?;
+    documentos::a_papelera(&contexto, &sesion, identificador(id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -169,8 +172,35 @@ async fn restaurar(
     sesion: Sesion,
     id: Identificador,
 ) -> Result<StatusCode, ErrorApi> {
-    documentos::restaurar(&contexto, &sesion, documento(id)?).await?;
+    documentos::restaurar(&contexto, &sesion, identificador(id)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Pregunta {
+    /// Si falta, no hay nada que buscar, igual que si está vacía.
+    #[serde(default)]
+    q: String,
+}
+
+async fn buscar(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    pregunta: Result<Query<Pregunta>, QueryRejection>,
+) -> Result<Json<Vec<Ficha>>, ErrorApi> {
+    let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
+    Ok(Json(busqueda::buscar(&contexto, &sesion, &q).await?))
+}
+
+async fn abrir_fragmento(
+    State(contexto): State<Contexto>,
+    sesion: Sesion,
+    id: Identificador,
+) -> Result<Json<FragmentoAbierto>, ErrorApi> {
+    busqueda::abrir_fragmento(&contexto, &sesion, identificador(id)?)
+        .await?
+        .map(Json)
+        .ok_or(ErrorApi::NoEncontrado)
 }
 
 /// Una ruta que recibe `Sesion` exige un token vigente.

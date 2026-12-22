@@ -5,6 +5,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::busqueda::ErrorBusqueda;
 use crate::documentos::{ErrorAccion, ErrorSubida};
 use crate::sesion::ErrorSesion;
 
@@ -84,6 +85,16 @@ impl From<ErrorAccion> for ErrorApi {
             ErrorAccion::SinAreas => Self::NoValido("Elige al menos un área."),
             ErrorAccion::AreaInexistente => Self::NoValido("Esa área no existe."),
             ErrorAccion::Base(causa) => Self::base_caida("Un cambio de documento", &causa),
+        }
+    }
+}
+
+impl From<ErrorBusqueda> for ErrorApi {
+    fn from(error: ErrorBusqueda) -> Self {
+        match error {
+            ErrorBusqueda::Sesion(error) => error.into(),
+            ErrorBusqueda::ConsultaLarga => Self::NoValido("Escribe como máximo 500 caracteres."),
+            ErrorBusqueda::Base(causa) => Self::base_caida("Una búsqueda", &causa),
         }
     }
 }
