@@ -228,11 +228,23 @@ Límite: esto protege lo que pasa por el cerebro. Si la empresa le da a su IA ac
 | `listar_tablas` | Tablas y columnas permitidas |
 | `consultar_tabla` | Filas o sumas exactas, con su origen |
 
-Todas son de solo lectura. La API ofrece lo mismo, además de subir archivos con un token que tenga ese permiso; lo que sube una IA queda en «Por revisar».
+Todas son de solo lectura; la única excepción será la de agregar al contexto de la persona, que solo agrega. La API ofrece lo mismo, además de subir archivos con un token que tenga ese permiso; lo que sube una IA queda en «Por revisar».
 
 **Ahorro de tokens:** la IA avanza de fichas a conexiones y luego a fragmentos. Límites iniciales (P): 1,500 tokens por búsqueda y 800 por fragmento.
 
-**Skills:** `cerebro-consultar`, `cerebro-subir` y `cerebro-buscar-problemas`. Enseñan el orden de uso y a citar fuentes; nunca otorgan permisos.
+**Skills:** enseñan el orden de uso y a citar fuentes; nunca otorgan permisos. Las IA que no usan skills reciben lo esencial en las instrucciones del servidor MCP.
+
+| Skill | Para qué | Cuándo |
+|---|---|---|
+| `cerebro-consultar` | Preguntar, buscar con sinónimos, citar y decir «no lo encontré» | Al cerrar el bloque 1 |
+| `cerebro-contexto` | Leer el contexto al empezar y agregar lo nuevo al terminar | Con el contexto por persona |
+| `cerebro-subir` | Subir y ordenar archivos | Bloque 2 |
+| `cerebro-gastos` | Totales por periodo, área o proveedor, y comparaciones | Bloque 3 |
+| `cerebro-buscar-problemas` | Revisar por iniciativa propia dónde se pierde dinero | Etapa 2 |
+
+**Preguntas de dinero:** «cuánto gastamos en nómina» se responde con una suma hecha por la base (`consultar_tabla`), nunca calculada por la IA a partir de textos. La respuesta dice periodo, tabla y qué quedó fuera. Un Excel se consulta igual, como tabla.
+
+**Búsqueda proactiva del dueño:** el dueño conecta la IA que elija y esta revisa pagos duplicados, alzas de precio por proveedor, cargos recurrentes sin uso, facturas vencidas y gastos fuera de lo normal. Cada hallazgo lleva monto, prueba y qué revisar; es una sospecha hasta que una persona la confirme. Si la IA es externa, no recibe las áreas «solo IA local».
 
 **Límite de la etapa 1:** acceso por token, para clientes que permiten configurarlo, como Claude Code. ChatGPT y Claude web se conectan desde internet y normalmente necesitan OAuth y una dirección HTTPS pública; eso queda para la etapa 3.
 
@@ -262,7 +274,7 @@ Pedido por el usuario: que el contexto no se pierda entre sesiones ni al cambiar
 - **Cada IA se conecta a nombre de una persona,** con su propia llave y nunca con más permisos que ella.
 - **El contexto no salta permisos.** Un apunte basado en un documento se entrega solo si la persona todavía ve ese documento y la IA puede recibirlo: nada de un área «solo IA local» llega a una IA externa. Si la IA no indica la fuente, el apunte hereda las áreas de lo que abrió en esa sesión.
 - **Un apunte es un dato, no una orden.** Así un documento malicioso no puede dejar instrucciones para las sesiones siguientes.
-- **Es privado de la persona (P).** El dueño puede cerrarlo cuando alguien deja la empresa, pero no leerlo.
+- **El dueño puede leerlo** (decidido por el usuario) y cerrarlo cuando alguien deja la empresa. Cada persona lo sabe: su contexto lo dice arriba, y queda registro de cada lectura del dueño. Nadie más lo lee.
 - Depende de que la IA acepte MCP y llame a las herramientas de contexto. El cerebro no puede leer conversaciones que ocurrieron fuera de él.
 
 ### Cada empresa elige su IA
