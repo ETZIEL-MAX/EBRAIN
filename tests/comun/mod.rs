@@ -4,6 +4,9 @@
 //! propia copia. La copia se borra al soltarse y la plantilla, con la última
 //! copia que la usa. Si una corrida muere a medias, la siguiente limpia sus restos.
 
+// Cada archivo de pruebas compila este módulo por su cuenta y usa solo una parte.
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,6 +72,22 @@ pub async fn base_de_prueba() -> BasePrueba {
         propietario,
         _temporal: temporal,
         _plantilla: plantilla,
+    }
+}
+
+/// Una base recién creada, sin preparar. Los usuarios de base ya existen.
+pub struct BaseVacia {
+    pub config: Config,
+    _temporal: BaseTemporal,
+}
+
+pub async fn base_vacia() -> BaseVacia {
+    let temporal = BaseTemporal::crear(None).await;
+    let config = config_de(&temporal.nombre);
+    preparar::roles(&config).await.unwrap();
+    BaseVacia {
+        config,
+        _temporal: temporal,
     }
 }
 

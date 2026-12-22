@@ -19,7 +19,11 @@ async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
     sqlx::query("SELECT 1")
         .execute(&bases.lector)
         .await
-        .map_err(|_| ErrorApi::BaseCaida)?;
+        .map_err(|causa| {
+            // La causa es para quien administra; quien pregunta solo recibe el aviso.
+            eprintln!("La revisión de salud falló: {causa}");
+            ErrorApi::BaseCaida
+        })?;
     Ok(Json(json!({ "estado": "ok" })))
 }
 

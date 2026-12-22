@@ -10,8 +10,9 @@ use crate::config::{Config, Usuario};
 
 static MIGRACIONES: Migrator = sqlx::migrate!();
 
-/// Identifica el turno para cambiar usuarios. El valor es arbitrario, pero no debe cambiar.
+/// Identifican los turnos. Los valores son arbitrarios, pero no deben cambiar.
 const TURNO_ROLES: i64 = 0x0000_CE4E_B400_0001;
+const TURNO_MIGRAR: i64 = 0x0000_CE4E_B400_0002;
 
 const SIN_PRIVILEGIOS: &str = "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION";
 
@@ -32,11 +33,7 @@ pub async fn roles(config: &Config) -> anyhow::Result<()> {
         .await
         .context("no se pudo entrar a PostgreSQL como administrador")?;
 
-    // El turno termina al cerrarse la conexión, también si algo falla.
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(TURNO_ROLES)
-        .execute(&mut admin)
-        .await?;
+    esperar_turno(&mut admin, TURNO_ROLES).await?;
 
     ajustar_rol(&mut admin, "cerebro_propietario", "NOLOGIN PASSWORD NULL").await?;
     for usuario in [
@@ -53,6 +50,15 @@ pub async fn roles(config: &Config) -> anyhow::Result<()> {
         ajustar_rol(&mut admin, usuario.nombre(), &acceso).await?;
     }
     admin.close().await?;
+    Ok(())
+}
+
+/// El turno termina al cerrarse la conexión, también si algo falla.
+async fn esperar_turno(admin: &mut PgConnection, turno: i64) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(turno)
+        .execute(admin)
+        .await?;
     Ok(())
 }
 
@@ -76,6 +82,7 @@ pub async fn migrar(config: &Config) -> anyhow::Result<()> {
     let mut admin = PgConnection::connect_with(&config.conexion(Usuario::Admin)?)
         .await
         .with_context(|| format!("no se pudo entrar a la base {}", config.base))?;
+    esperar_turno(&mut admin, TURNO_MIGRAR).await?;
 
     sqlx::raw_sql(
         "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;

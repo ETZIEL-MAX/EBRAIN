@@ -71,7 +71,7 @@ impl Config {
 
         Ok(Self {
             servidor: texto("CEREBRO_DB_SERVIDOR", "127.0.0.1"),
-            puerto: interpretar("CEREBRO_DB_PUERTO", &texto("CEREBRO_DB_PUERTO", "5433"))?,
+            puerto: interpretar("CEREBRO_DB_PUERTO", &texto("CEREBRO_DB_PUERTO", "5434"))?,
             base: texto("CEREBRO_DB_NOMBRE", "cerebro"),
             escucha: interpretar(
                 "CEREBRO_ESCUCHA",
@@ -136,6 +136,14 @@ mod tests {
         }
         let error = config.conexion(Usuario::Admin).unwrap_err().to_string();
         assert_eq!(error, "falta la variable CEREBRO_CLAVE_ADMIN");
+    }
+
+    #[test]
+    fn sin_variables_usa_los_puertos_del_cerebro() {
+        let config = config_con(&[]).unwrap();
+
+        assert_eq!(config.puerto, 5434);
+        assert_eq!(config.escucha.to_string(), "127.0.0.1:8090");
     }
 
     #[test]

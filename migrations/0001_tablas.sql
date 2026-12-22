@@ -91,10 +91,10 @@ CREATE TABLE fragmentos (
                      || to_tsvector('spanish', sin_acentos(texto))
                  ) STORED,
     UNIQUE (id, documento_id),
+    UNIQUE (version_id, orden),
     FOREIGN KEY (version_id, documento_id) REFERENCES versiones (id, documento_id)
 );
 CREATE INDEX ON fragmentos (documento_id);
-CREATE INDEX ON fragmentos (version_id);
 CREATE INDEX ON fragmentos USING gin (tsv);
 
 -- Grafo
@@ -130,6 +130,7 @@ CREATE TABLE conexiones (
     tipo    text NOT NULL,
     UNIQUE (origen, destino, tipo)
 );
+CREATE INDEX ON conexiones (destino);
 
 CREATE TABLE pruebas (
     conexion_id  uuid NOT NULL REFERENCES conexiones,

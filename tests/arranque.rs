@@ -6,7 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use cerebro::config::{Config, Usuario};
 use cerebro::{api, preparar};
-use comun::base_de_prueba;
+use comun::{base_de_prueba, base_vacia};
 use futures_util::future::join_all;
 use sqlx::{Connection, PgConnection};
 use tower::ServiceExt;
@@ -67,6 +67,80 @@ async fn seis_bases_en_paralelo_no_chocan() {
             .unwrap();
         assert_eq!(areas, esperadas);
     }
+}
+
+#[tokio::test]
+async fn migrar_a_la_vez_no_choca() {
+    let b = base_vacia().await;
+
+    for resultado in join_all((0..6).map(|_| preparar::migrar(&b.config))).await {
+        resultado.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn las_tablas_son_del_propietario() {
+    let b = base_de_prueba().await;
+
+    let tablas: Vec<(String, String)> = sqlx::query_as(
+        "SELECT tablename::text, tableowner::text FROM pg_tables WHERE schemaname = 'public'",
+    )
+    .fetch_all(&b.propietario)
+    .await
+    .unwrap();
+
+    assert!(tablas.iter().any(|(tabla, _)| tabla == "documentos"));
+    for (tabla, dueno) in tablas {
+        assert_eq!(dueno, "cerebro_propietario", "{tabla}");
+    }
+}
+
+#[tokio::test]
+async fn el_lector_no_crea_nada_en_la_base() {
+    let b = base_de_prueba().await;
+
+    let permisos: (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_database_privilege('cerebro_lector', current_database(), 'TEMPORARY'),
+                has_database_privilege('cerebro_lector', current_database(), 'CREATE'),
+                has_schema_privilege('cerebro_lector', 'public', 'CREATE')",
+    )
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+
+    assert_eq!(permisos, (false, false, false));
+}
+
+#[tokio::test]
+async fn no_hay_dos_fragmentos_en_el_mismo_lugar() {
+    let b = base_de_prueba().await;
+    sqlx::raw_sql(
+        "INSERT INTO sujetos (id, tipo, nombre, externo)
+         VALUES ('00000000-0000-4000-8000-000000000001', 'persona', 'Ana', false);
+         INSERT INTO documentos (id, titulo, clase, subido_por)
+         VALUES ('00000000-0000-4000-8000-000000000002', 'Lista', 'archivo',
+                 '00000000-0000-4000-8000-000000000001');
+         INSERT INTO versiones
+             (id, documento_id, numero, huella, tipo_mime, tamano, ruta_relativa, vigente)
+         VALUES ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002',
+                 1, '', 'text/plain', 1, 'a', true);",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    let agregar = || {
+        sqlx::query(
+            "INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
+             VALUES (gen_random_uuid(), '00000000-0000-4000-8000-000000000003',
+                     '00000000-0000-4000-8000-000000000002', 0, '{}', 'hola')",
+        )
+        .execute(&b.propietario)
+    };
+    agregar().await.unwrap();
+
+    let error = agregar().await.unwrap_err();
+
+    assert!(error.into_database_error().unwrap().is_unique_violation());
 }
 
 #[tokio::test]

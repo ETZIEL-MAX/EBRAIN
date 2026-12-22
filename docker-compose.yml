@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${CEREBRO_CLAVE_ADMIN:?falta CEREBRO_CLAVE_ADMIN}
       POSTGRES_DB: ${CEREBRO_DB_NOMBRE:-cerebro}
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${CEREBRO_DB_PUERTO:-5434}:5432"
     volumes:
       - db:/var/lib/postgresql/data
     healthcheck:
