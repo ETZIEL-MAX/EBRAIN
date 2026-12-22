@@ -67,7 +67,7 @@ El usuario eligió la A el 22 de diciembre de 2026.
       Opcional: modelo de lenguaje local o externo
 ```
 
-- **Un programa y una base**, con Docker Compose. El modelo de lenguaje local es un tercer servicio opcional.
+- **Un programa y una base**, con Docker Compose. La preparación de la base y la administración corren aparte: el servidor nunca tiene la clave de administrador. El modelo de lenguaje local es un tercer servicio opcional.
 - **La cola de trabajo vive en PostgreSQL**; no se necesita Redis.
 - **El grafo vive en tablas de PostgreSQL** (nodos, conexiones y pruebas). No se usa una base de grafos aparte (P).
 - **Los embeddings se calculan localmente** dentro del programa (P).
@@ -174,6 +174,8 @@ Solo una persona con permiso borra, desde la web. El archivo deja de aparecer de
 - **Toda conexión guarda su prueba:** archivo, página o fila, fecha y si salió por regla o por IA.
 - **Reglas primero.** Excel, SQL y XML se conectan sin IA. La IA lee solo texto libre, una vez por versión.
 - **Sin modelo configurado el cerebro sigue funcionando** con reglas, palabras clave y embeddings.
+- **Identidad:** un nodo puede tener varios identificadores. Cliente y proveedor comparten el tipo «entidad», porque un mismo RFC puede ser ambos; el papel va en la conexión.
+- **Nombres:** el nombre de un nodo sale de una mención visible para quien pregunta, no de quien lo creó primero.
 - **Duplicados:** se unen solos cuando coincide un identificador fuerte (RFC, SKU, correo). Los parecidos por nombre los confirma una persona. Toda unión se puede deshacer.
 
 ## 8. Permisos y subcerebros
@@ -192,7 +194,11 @@ Un **subcerebro es una vista** del mismo cerebro, no una copia.
 5. Un hallazgo se ve solo si se pueden ver **todas** sus pruebas.
 6. No se avisa que «hay resultados ocultos», ni con conteos.
 
-Se aplican dos veces: en el programa y con seguridad por fila (RLS) en PostgreSQL. El programa consulta con un usuario de base que no puede saltarse RLS. En la base externa los aplica el servidor al armar cada consulta.
+7. Lo ajeno y lo inexistente responden igual.
+8. Solo el dueño cambia el área de un archivo ya publicado.
+9. Por MCP solo entran tokens de IA, y toda IA es externa salvo que el administrador la declare local. Un token de persona no debe ponerse en una IA: por la API no se puede distinguir.
+
+Se aplican dos veces: en el programa y con seguridad por fila (RLS) en PostgreSQL. El programa consulta con un usuario de base que no puede saltarse RLS. En la base externa los aplica el servidor al armar cada consulta. RLS no protege si un atacante logra ejecutar SQL arbitrario, porque podría cambiar el sujeto; por eso ninguna consulta se arma pegando texto.
 
 ### IA local y externa
 Cada área puede marcarse **«solo IA local»**. Sus datos no se entregan a tokens externos ni a modelos externos al procesar archivos. El administrador declara si un token es local; el sistema no puede comprobarlo por sí mismo.
