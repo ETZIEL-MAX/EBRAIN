@@ -31,7 +31,7 @@ La meta es que una IA proactiva encuentre **problemas que la empresa no sabía q
 | Etapa | Contenido |
 |---|---|
 | **1. Base** | Archivos, imágenes, una base SQL, grafo, permisos, web, API, MCP y skills |
-| **2. Vigilante** | Revisión programada y 3 a 5 tipos de hallazgos que valgan dinero |
+| **2. Vigilante** | Revisión programada, revisión al llegar información nueva y 3 a 5 tipos de hallazgos que valgan dinero |
 | **3. Expansión** | NoSQL, más conectores, nóminas reales, OAuth y más áreas |
 
 Este documento detalla la etapa 1. Las etapas 2 y 3 tendrán su propio diseño; aquí solo se deja listo lo que necesitan. Durante la etapa 1 se busca a mano algún problema real con los datos del piloto, para saber pronto si el vigilante vale la pena.
@@ -84,8 +84,8 @@ Se confirman con una prueba corta al empezar.
 
 ## 5. Cómo entra la información
 
-1. **Llega** por la web (arrastrar), por una carpeta vigilada o por la API.
-2. **Se le asigna área.** Cada carpeta vigilada tiene un área fija. En la web la elige la persona, con sugerencia del sistema. Sin área queda en «Por revisar», visible solo para quien lo subió y el dueño.
+1. **Llega** por la web (arrastrar archivos o carpetas completas, o tomar una foto desde el celular), por una carpeta vigilada o por la API.
+2. **Se organiza solo.** El sistema detecta tipo, fecha, tema, clientes, proveedores y productos. El área sigue las reglas de abajo.
 3. **Se guarda el original** y se calcula su huella. Si es idéntico a otro, no se procesa de nuevo. Si cambió, se crea una versión nueva y la anterior deja de usarse en respuestas.
 4. **Se lee** según su tipo.
 5. **Se conecta** al grafo.
@@ -100,11 +100,31 @@ Se confirman con una prueba corta al empezar.
 
 Si un archivo falla, aparece en la web con el motivo y un botón para reintentar. El OCR con baja confianza se marca como dudoso.
 
-**Borrar** un archivo quita también sus fragmentos, vectores y las conexiones que solo dependían de él.
+### Cómo se asigna el área
+El área decide quién ve el archivo, así que un error aquí es una filtración.
+
+1. Si viene de una carpeta o conexión con área fija, usa esa.
+2. Si quien lo sube tiene una sola área, usa esa.
+3. En otro caso, el sistema sugiere y la persona confirma con un clic, uno por uno o en grupo.
+4. Si parece delicado (sueldos, datos bancarios, expedientes) y su área no es restringida, se detiene en «Por revisar».
+
+«Por revisar» solo lo ven quien subió el archivo y el dueño. El sistema nunca amplía por su cuenta quién puede ver algo. Las correcciones se pueden guardar como regla, por ejemplo «lo de este proveedor va a compras».
+
+### Actualización
+| Origen | Cuándo se refleja |
+|---|---|
+| Base SQL, movimientos | Al momento: se consulta en vivo |
+| Base SQL, catálogos del grafo | Cada 5 minutos, configurable (P) |
+| Carpeta vigilada, web y API | Se detecta en segundos; queda listo al terminar de leerse |
+
+Además de los avisos de la carpeta, una revisión periódica recoge lo que se haya escapado. Cada respuesta indica la fecha de su dato. Capturar cada cambio de la base al instante (CDC) queda para la etapa 3, si el piloto lo necesita.
+
+### Borrado
+Solo una persona con permiso borra, desde la web. El archivo deja de aparecer de inmediato y pasa 30 días en la papelera (P); después se eliminan el original, sus fragmentos, sus vectores y las conexiones que solo dependían de él. Si desaparece de una carpeta vigilada, no se borra del cerebro: se marca para que una persona decida.
 
 ## 6. Bases de datos de la empresa
 
-- Se conectan con un usuario **de solo lectura**. Los datos se quedan donde están.
+- Se conectan con un usuario **de solo lectura**. Los datos se quedan donde están. Al conectar, el cerebro revisa los permisos de ese usuario y **rechaza la conexión si puede escribir o borrar**.
 - El cerebro lee tablas, columnas y llaves. Una persona confirma qué significa cada tabla y a qué área pertenece. Una columna puede ser más restringida que su tabla.
 - Al grafo solo entran catálogos elegidos, como clientes, productos y proveedores. Los movimientos se consultan en vivo.
 - **La IA no escribe SQL libre.** Pide tabla, columnas, filtros, agrupación y sumas; el servidor revisa permisos y arma la consulta, con límite de filas y de tiempo (P).
@@ -139,6 +159,15 @@ Se aplican dos veces: en el programa y con seguridad por fila (RLS) en PostgreSQ
 
 ### IA local y externa
 Cada área puede marcarse **«solo IA local»**. Sus datos no se entregan a tokens externos ni a modelos externos al procesar archivos. El administrador declara si un token es local; el sistema no puede comprobarlo por sí mismo.
+
+### Nada se borra por una IA
+1. No existe herramienta MCP para borrar o modificar.
+2. Las consultas de MCP usan un usuario de PostgreSQL que solo puede leer. El registro de consultas se escribe por otra vía.
+3. El vigilante lee con las mismas restricciones y solo puede agregar hallazgos en su propia tabla.
+4. Una IA con permiso de subir solo agrega a «Por revisar»; no reemplaza ni borra.
+5. Respaldo diario automático, guardado aparte (P).
+
+Límite: esto protege lo que pasa por el cerebro. Si la empresa le da a su IA acceso directo a la carpeta o a la base, el cerebro no puede impedir lo que haga por ahí.
 
 ### Seguridad
 - Todo contenido se entrega a la IA marcado como datos, no como instrucciones. Esto reduce el riesgo de instrucciones ocultas, pero no lo elimina; la protección real es que las herramientas solo leen y respetan permisos.
@@ -216,6 +245,7 @@ Metas iniciales (P), con unas 30 preguntas reales de la empresa piloto:
 - Al menos 85 % correctas, y todas con fuente o con «no lo encontré».
 - Al menos 80 % menos tokens que dar los documentos completos, sin perder aciertos.
 - **Cero filtraciones** en pruebas automáticas que intentan leer un área ajena por cada herramienta, la API, la web y directamente en la base.
+- **Cero borrados o cambios** en pruebas automáticas que intentan escribir por cada herramienta MCP, con el usuario de lectura y en la base conectada.
 - Memoria de Docker dentro de las metas de la sección 11, medida en los niveles chico y básico.
 - Un respaldo restaurado con éxito en una instalación limpia.
 
