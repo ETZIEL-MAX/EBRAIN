@@ -15,7 +15,6 @@ use std::sync::{Arc, LazyLock, Weak, mpsc};
 use cerebro::config::{Config, Usuario};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
-use cerebro::originales::Originales;
 use cerebro::preparar;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -51,10 +50,7 @@ pub struct BasePrueba {
 
 impl BasePrueba {
     pub fn contexto(&self) -> Contexto {
-        Contexto {
-            bases: self.bases.clone(),
-            originales: Originales::en(&self.carpeta.0),
-        }
+        Contexto::nuevo(self.bases.clone(), &self.config)
     }
 
     /// Entra como administrador, para leer catálogos que nadie más puede ver.
@@ -68,7 +64,9 @@ impl BasePrueba {
 pub async fn base_de_prueba() -> BasePrueba {
     let plantilla = plantilla().await;
     let temporal = BaseTemporal::crear(Some(&plantilla.nombre)).await;
-    let config = config_de(&temporal.nombre);
+    let carpeta = CarpetaTemporal::crear();
+    let mut config = config_de(&temporal.nombre);
+    config.datos = carpeta.0.clone();
     // PostgreSQL no copia el dueño ni los permisos de la base al clonarla.
     preparar::migrar(&config).await.unwrap();
 
@@ -90,7 +88,7 @@ pub async fn base_de_prueba() -> BasePrueba {
         bases: Bases::conectar(&config).await.unwrap(),
         config,
         propietario,
-        carpeta: CarpetaTemporal::crear(),
+        carpeta,
         _temporal: temporal,
         _plantilla: plantilla,
     }

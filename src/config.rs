@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use sqlx::postgres::PgConnectOptions;
@@ -57,6 +59,14 @@ pub struct Config {
     pub escucha: SocketAddr,
     /// Carpeta donde se guardan los archivos originales.
     pub datos: PathBuf,
+    /// Para la fecha que se muestra de cada archivo.
+    pub zona_horaria: String,
+    /// Conexiones HTTP abiertas a la vez.
+    pub conexiones_maximas: NonZeroU16,
+    /// Lo que se espera a que lleguen las cabeceras de una petición.
+    pub espera_cabeceras: Duration,
+    /// Lo que se espera a que llegue el cuerpo.
+    pub espera_cuerpo: Duration,
     pub conexiones_por_reserva: u32,
     claves: HashMap<Usuario, String>,
 }
@@ -81,6 +91,13 @@ impl Config {
                 &texto("CEREBRO_ESCUCHA", "127.0.0.1:8090"),
             )?,
             datos: texto("CEREBRO_DATOS", "datos").into(),
+            zona_horaria: texto("CEREBRO_ZONA_HORARIA", "America/Mexico_City"),
+            conexiones_maximas: interpretar(
+                "CEREBRO_CONEXIONES",
+                &texto("CEREBRO_CONEXIONES", "256"),
+            )?,
+            espera_cabeceras: Duration::from_secs(10),
+            espera_cuerpo: Duration::from_mins(1),
             conexiones_por_reserva: 5,
             claves: Usuario::TODOS
                 .into_iter()
@@ -149,6 +166,8 @@ mod tests {
         assert_eq!(config.puerto, 5434);
         assert_eq!(config.escucha.to_string(), "127.0.0.1:8090");
         assert_eq!(config.datos, PathBuf::from("datos"));
+        assert_eq!(config.zona_horaria, "America/Mexico_City");
+        assert_eq!(config.conexiones_maximas.get(), 256);
     }
 
     #[test]
@@ -167,5 +186,7 @@ mod tests {
             error.to_string(),
             "la variable CEREBRO_DB_PUERTO tiene un valor no válido: «abc»"
         );
+        // Con cero conexiones no atendería a nadie.
+        assert!(config_con(&[("CEREBRO_CONEXIONES", "0")]).is_err());
     }
 }

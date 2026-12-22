@@ -8,6 +8,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::config::{Config, Usuario};
+use crate::sesion::{ErrorSesion, Sesion};
 
 /// Una reserva por usuario limitado. Aquí nunca entran el administrador ni el gestor.
 #[derive(Clone)]
@@ -31,14 +32,56 @@ impl Bases {
         })
     }
 
-    /// Transacción que solo puede leer, y solo lo que ese sujeto puede ver.
+    /// Para leer en nombre de una sesión. Comprueba otra vez el token: pudo revocarse
+    /// mientras llegaba el cuerpo de la petición.
+    pub async fn leer_sesion(
+        &self,
+        sesion: &Sesion,
+    ) -> Result<Transaction<'static, Postgres>, ErrorSesion> {
+        let mut tx = self.leer_como(sesion.sujeto).await?;
+        let vigente: bool = sqlx::query_scalar("SELECT token_vigente($1, $2)")
+            .bind(sesion.token)
+            .bind(sesion.sujeto)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !vigente {
+            return Err(ErrorSesion::Invalido);
+        }
+        Ok(tx)
+    }
+
+    /// Para cambiar algo en nombre de una sesión. Además del token vigente, exige que
+    /// siga permitiendo subir.
+    pub async fn escribir_sesion(
+        &self,
+        sesion: &Sesion,
+    ) -> Result<Transaction<'static, Postgres>, ErrorSesion> {
+        let mut tx = self.escribir_como(sesion.sujeto).await?;
+        let (vigente, puede_subir): (bool, bool) =
+            sqlx::query_as("SELECT token_vigente($1, $2), token_puede_subir($1, $2)")
+                .bind(sesion.token)
+                .bind(sesion.sujeto)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !vigente {
+            return Err(ErrorSesion::Invalido);
+        }
+        if !puede_subir {
+            return Err(ErrorSesion::SinPermiso);
+        }
+        Ok(tx)
+    }
+
+    /// Transacción que solo puede leer, y solo lo que ese sujeto puede ver. No comprueba
+    /// el token: fuera de aquí y de las pruebas se usa `leer_sesion`.
     pub async fn leer_como(&self, sujeto: Uuid) -> sqlx::Result<Transaction<'static, Postgres>> {
         let mut tx = self.lector.begin_with("BEGIN READ ONLY").await?;
         fijar_sujeto(&mut tx, sujeto).await?;
         Ok(tx)
     }
 
-    /// Transacción para agregar en nombre de ese sujeto.
+    /// Transacción para agregar en nombre de ese sujeto. No comprueba el token: fuera de
+    /// aquí y de las pruebas se usa `escribir_sesion`.
     pub async fn escribir_como(
         &self,
         sujeto: Uuid,

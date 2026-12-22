@@ -12,12 +12,13 @@ pub enum TipoSujeto {
     Ia,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sesion {
     pub sujeto: Uuid,
     /// Identificador del token, no el token.
     pub token: Uuid,
     pub tipo: TipoSujeto,
+    /// Permite subir y también confirmar, cambiar áreas, borrar y restaurar.
     pub puede_subir: bool,
 }
 
@@ -25,7 +26,15 @@ pub struct Sesion {
 pub enum ErrorSesion {
     /// Falta, está mal escrito, no existe, venció o fue revocado: no se dice cuál.
     Invalido,
+    /// Vigente, pero de solo lectura.
+    SinPermiso,
     Base(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ErrorSesion {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Base(error)
+    }
 }
 
 pub async fn validar(bases: &Bases, token: &str) -> Result<Sesion, ErrorSesion> {
@@ -36,8 +45,7 @@ pub async fn validar(bases: &Bases, token: &str) -> Result<Sesion, ErrorSesion> 
         sqlx::query_as("SELECT sujeto, token, tipo, puede_subir FROM sesion_de_token($1)")
             .bind(huella(token))
             .fetch_optional(&bases.lector)
-            .await
-            .map_err(ErrorSesion::Base)?;
+            .await?;
     let (sujeto, token, tipo, puede_subir) = fila.ok_or(ErrorSesion::Invalido)?;
     let tipo = match tipo.as_str() {
         "persona" => TipoSujeto::Persona,

@@ -1,5 +1,7 @@
 //! Rutas HTTP.
 
+use std::time::Duration;
+
 use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{
@@ -16,9 +18,12 @@ use uuid::Uuid;
 
 use crate::contexto::Contexto;
 use crate::db::Bases;
-use crate::documentos::{self, Subida, TAMANO_MAXIMO};
+use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
 use crate::sesion::{self, ErrorSesion, Sesion};
+
+/// De sobra para la lista más larga de áreas.
+const JSON_MAXIMO: usize = 16 * 1024;
 
 pub fn rutas(contexto: Contexto) -> Router {
     Router::new()
@@ -27,8 +32,14 @@ pub fn rutas(contexto: Contexto) -> Router {
             "/api/documentos",
             post(subir).layer(DefaultBodyLimit::max(TAMANO_MAXIMO)),
         )
-        .route("/api/documentos/{id}/confirmar", post(confirmar))
-        .route("/api/documentos/{id}/areas", post(cambiar_areas))
+        .route(
+            "/api/documentos/{id}/confirmar",
+            post(confirmar).layer(DefaultBodyLimit::max(JSON_MAXIMO)),
+        )
+        .route(
+            "/api/documentos/{id}/areas",
+            post(cambiar_areas).layer(DefaultBodyLimit::max(JSON_MAXIMO)),
+        )
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
         .fallback(async || ErrorApi::NoEncontrado)
@@ -63,20 +74,37 @@ async fn subir(
         return Err(ErrorApi::SinPermiso);
     }
     let Query(datos) = datos.map_err(|_| ErrorApi::MalEscrita)?;
-    let bytes = Bytes::from_request(peticion, &())
-        .await
+    let turno = contexto
+        .turnos
+        .tomar(sesion.sujeto)
+        .ok_or(ErrorApi::MuchasSubidas)?;
+    let bytes = a_tiempo(contexto.espera_cuerpo, Bytes::from_request(peticion, &()))
+        .await?
         .map_err(|rechazo| match rechazo.status() {
             StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::DemasiadoGrande,
             _ => ErrorApi::MalEscrita,
         })?;
-    let subida =
-        documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await?;
+    // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y el turno
+    // no queda libre antes de tiempo.
+    let subida = tokio::spawn(async move {
+        let _turno = turno;
+        documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await
+    })
+    .await
+    .map_err(|error| ErrorSubida::Archivo(error.into()))??;
     let codigo = if subida.repetido {
         StatusCode::OK
     } else {
         StatusCode::CREATED
     };
     Ok((codigo, Json(subida)))
+}
+
+/// Sin esto, una petición que nunca termina ocuparía memoria para siempre.
+async fn a_tiempo<T>(espera: Duration, lectura: impl Future<Output = T>) -> Result<T, ErrorApi> {
+    tokio::time::timeout(espera, lectura)
+        .await
+        .map_err(|_| ErrorApi::Tardanza)
 }
 
 type Identificador = Result<Path<Uuid>, PathRejection>;
@@ -91,19 +119,27 @@ struct Areas {
     areas: Vec<Uuid>,
 }
 
-fn areas(cuerpo: Result<Json<Areas>, JsonRejection>) -> Result<Vec<Uuid>, ErrorApi> {
-    cuerpo
-        .map(|Json(cuerpo)| cuerpo.areas)
-        .map_err(|_| ErrorApi::MalEscrita)
+async fn areas(contexto: &Contexto, peticion: Request) -> Result<Vec<Uuid>, ErrorApi> {
+    match a_tiempo(contexto.espera_cuerpo, Json::from_request(peticion, &())).await? {
+        Ok(Json(Areas { areas })) => Ok(areas),
+        Err(JsonRejection::MissingJsonContentType(_)) => Err(ErrorApi::SinTipoJson),
+        // Lo único que cabe en este cuerpo es la lista de áreas.
+        Err(rechazo) if rechazo.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(ErrorAccion::DemasiadasAreas.into())
+        }
+        Err(_) => Err(ErrorApi::MalEscrita),
+    }
 }
 
 async fn confirmar(
     State(contexto): State<Contexto>,
     sesion: Sesion,
     id: Identificador,
-    cuerpo: Result<Json<Areas>, JsonRejection>,
+    peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
-    documentos::confirmar(&contexto, &sesion, documento(id)?, &areas(cuerpo)?).await?;
+    let documento = documento(id)?;
+    let areas = areas(&contexto, peticion).await?;
+    documentos::confirmar(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -111,9 +147,11 @@ async fn cambiar_areas(
     State(contexto): State<Contexto>,
     sesion: Sesion,
     id: Identificador,
-    cuerpo: Result<Json<Areas>, JsonRejection>,
+    peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
-    documentos::cambiar_areas(&contexto, &sesion, documento(id)?, &areas(cuerpo)?).await?;
+    let documento = documento(id)?;
+    let areas = areas(&contexto, peticion).await?;
+    documentos::cambiar_areas(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -166,7 +204,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::originales::Originales;
+    use crate::config::Config;
 
     /// Con reservas que apuntan a un puerto donde no hay nadie.
     fn contexto_sin_base() -> Contexto {
@@ -177,14 +215,12 @@ mod tests {
                     .host("127.0.0.1")
                     .port(1),
             );
-        Contexto {
-            bases: Bases {
-                lector: reserva.clone(),
-                app: reserva.clone(),
-                auditor: reserva,
-            },
-            originales: Originales::en(std::path::Path::new("no-se-usa")),
-        }
+        let bases = Bases {
+            lector: reserva.clone(),
+            app: reserva.clone(),
+            auditor: reserva,
+        };
+        Contexto::nuevo(bases, &Config::desde_variables(|_| None).unwrap())
     }
 
     async fn pedir(ruta: &str) -> (u16, String) {

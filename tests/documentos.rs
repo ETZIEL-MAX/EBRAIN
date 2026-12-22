@@ -16,8 +16,8 @@ use cerebro::documentos::{
     restaurar, subir_texto,
 };
 use cerebro::originales::Originales;
-use cerebro::sesion::{Sesion, TipoSujeto};
-use comun::{BasePrueba, base_de_prueba, dar_area, empresa, ia, persona};
+use cerebro::sesion::{ErrorSesion, Sesion, TipoSujeto};
+use comun::{BasePrueba, Empresa, base_de_prueba, dar_area};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,10 +27,40 @@ use uuid::Uuid;
 
 const TEXTO: &[u8] = "Lista de precios del catálogo.".as_bytes();
 
+async fn empresa(b: &BasePrueba) -> Empresa {
+    let empresa = comun::empresa(b).await;
+    dar_tokens(b).await;
+    empresa
+}
+
+async fn persona(b: &BasePrueba, nombre: &str, area: Uuid, rol: &str) -> Uuid {
+    let id = comun::persona(b, nombre, area, rol).await;
+    dar_tokens(b).await;
+    id
+}
+
+async fn ia(b: &BasePrueba, nombre: &str, externa: bool) -> Uuid {
+    let id = comun::ia(b, nombre, externa, &[]).await;
+    dar_tokens(b).await;
+    id
+}
+
+/// Un token vigente por sujeto, con su mismo identificador para no tener que buscarlo.
+async fn dar_tokens(b: &BasePrueba) {
+    sqlx::query(
+        "INSERT INTO tokens (id, sujeto_id, hash, vence, puede_subir)
+         SELECT id, id, uuid_send(id), now() + interval '1 day', true FROM sujetos
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+}
+
 fn sesion(sujeto: Uuid) -> Sesion {
     Sesion {
         sujeto,
-        token: Uuid::new_v4(),
+        token: sujeto,
         tipo: TipoSujeto::Persona,
         puede_subir: true,
     }
@@ -148,6 +178,26 @@ async fn responsable_de_varias_areas_publica_solo_en_la_que_elige() {
 }
 
 #[tokio::test]
+async fn el_dueno_publica_en_el_area_que_elige() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let dueno = sesion(e.dueno);
+
+    for (texto, area, estado) in [
+        ("uno", Some(e.compras), queda("listo", [e.compras])),
+        ("dos", None, queda("por_revisar", [])),
+        ("tres", Some(Uuid::new_v4()), queda("por_revisar", [])),
+    ] {
+        let subida = subir_texto(&c, &dueno, "Nota", texto.as_bytes(), area)
+            .await
+            .unwrap();
+        assert_eq!(como_esta(&b, subida.documento).await, estado, "{texto}");
+        assert_eq!(subida.estado == Estado::Listo, estado.0 == "listo");
+    }
+}
+
+#[tokio::test]
 async fn lector_sube_pero_no_publica() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
@@ -211,7 +261,7 @@ async fn subir_exige_permiso_de_subir() {
         };
         falla!(
             subir_texto(&c, &sin_permiso, "Lista", TEXTO, None).await,
-            ErrorSubida::SinPermiso
+            ErrorSubida::Sesion(ErrorSesion::SinPermiso)
         );
     }
 
@@ -253,6 +303,134 @@ async fn repetido_solo_si_ya_puede_verlo() {
         assert_eq!(otra_vez.estado, Estado::Listo);
     }
     assert_eq!(cuantos_documentos(&b).await, antes);
+}
+
+/// Lo que alguien dejó por revisar no se traga una subida oficial, ni se publica con ella.
+#[tokio::test]
+async fn lo_que_otro_dejo_por_revisar_no_cuenta_como_repetido() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let [ia, dueno] = [sesion_de_ia(e.ia_ventas), sesion(e.dueno)];
+    let falsa = subir_texto(&c, &ia, "Título falso", TEXTO, None)
+        .await
+        .unwrap();
+
+    // El dueño sí ve lo de la IA.
+    for area in [None, Some(e.ventas)] {
+        let oficial = subir_texto(&c, &dueno, "Lista", TEXTO, area).await.unwrap();
+        assert!(!oficial.repetido);
+        assert_ne!(oficial.documento, falsa.documento);
+        assert!(fragmentos(&b, oficial.documento).await[0].starts_with("Lista\n"));
+    }
+
+    assert_eq!(
+        como_esta(&b, falsa.documento).await,
+        queda("por_revisar", [])
+    );
+    assert!(fragmentos(&b, falsa.documento).await[0].starts_with("Título falso\n"));
+}
+
+#[tokio::test]
+async fn repetido_se_mide_en_el_area_a_la_que_va() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    dar_area(&b, e.ana_ventas, e.compras, "responsable").await;
+    dar_area(&b, e.luis_ventas, e.compras, "lector").await;
+    let [ana, luis] = [e.ana_ventas, e.luis_ventas].map(sesion);
+    let subir = async |quien, area| subir_texto(&c, quien, "Lista", TEXTO, area).await.unwrap();
+
+    let en_ventas = subir(&ana, Some(e.ventas)).await;
+    // A quien solo lee le pasa igual: lo de ventas no responde por compras.
+    let de_luis = subir(&luis, Some(e.compras)).await;
+    assert!(!de_luis.repetido);
+    assert_eq!(de_luis.estado, Estado::PorRevisar);
+    let en_compras = subir(&ana, Some(e.compras)).await;
+    assert!(!en_compras.repetido);
+    assert_eq!(en_compras.estado, Estado::Listo);
+    let esperado = queda("listo", [e.compras]);
+    assert_eq!(como_esta(&b, en_compras.documento).await, esperado);
+
+    let antes = cuantos_documentos(&b).await;
+    for (quien, area, documento) in [
+        (&ana, Some(e.ventas), en_ventas.documento),
+        (&ana, Some(e.compras), en_compras.documento),
+        (&ana, None, en_ventas.documento),
+        (&luis, Some(e.compras), en_compras.documento),
+        (&sesion(e.dueno), Some(e.compras), en_compras.documento),
+    ] {
+        let otra_vez = subir(quien, area).await;
+        assert!(otra_vez.repetido);
+        assert_eq!(otra_vez.documento, documento);
+    }
+    assert_eq!(cuantos_documentos(&b).await, antes);
+}
+
+#[tokio::test]
+async fn repetir_lo_propio_por_revisar_no_lo_duplica() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let ia = sesion_de_ia(e.ia_ventas);
+    let primera = subir_texto(&c, &ia, "Nota", TEXTO, None).await.unwrap();
+
+    // El área pedida no se guarda, así que otra copia no diría nada nuevo.
+    for area in [None, Some(e.ventas), Some(e.compras), Some(Uuid::new_v4())] {
+        let otra_vez = subir_texto(&c, &ia, "Nota", TEXTO, area).await.unwrap();
+        assert!(otra_vez.repetido);
+        assert_eq!(otra_vez.documento, primera.documento);
+        assert_eq!(otra_vez.estado, Estado::PorRevisar);
+    }
+}
+
+/// Ana ve el plan por ventas. Que también esté en compras no se lo dice la respuesta.
+#[tokio::test]
+async fn repetido_no_dice_en_que_otras_areas_esta() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let [ana, dueno] = [e.ana_ventas, e.dueno].map(sesion);
+
+    for (texto, area) in [("uno", e.compras), ("dos", Uuid::new_v4())] {
+        let texto = texto.as_bytes();
+        let subida = subir_texto(&c, &dueno, "Plan", texto, Some(e.ventas))
+            .await
+            .unwrap();
+        cambiar_areas(&c, &dueno, subida.documento, &[e.ventas, e.compras])
+            .await
+            .unwrap();
+
+        let de_ana = subir_texto(&c, &ana, "Plan", texto, Some(area))
+            .await
+            .unwrap();
+
+        assert!(!de_ana.repetido);
+        assert_eq!(de_ana.estado, Estado::PorRevisar);
+    }
+}
+
+#[tokio::test]
+async fn una_copia_que_no_se_ve_no_cuenta_como_repetida() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    // Es parte de nóminas, pero por ser externa no ve lo que hay ahí.
+    let externa = ia(&b, "externa", true).await;
+    dar_area(&b, externa, e.nominas, "lector").await;
+    subir_texto(&c, &sesion(e.dueno), "Nota", TEXTO, Some(e.nominas))
+        .await
+        .unwrap();
+
+    // Luis no pide área ni tiene dónde publicar: cuenta todo lo publicado que él vea.
+    for (quien, area) in [
+        (sesion(e.luis_ventas), None),
+        (sesion_de_ia(externa), Some(e.nominas)),
+    ] {
+        let subida = subir_texto(&c, &quien, "Nota", TEXTO, area).await.unwrap();
+        assert!(!subida.repetido);
+        assert_eq!(subida.estado, Estado::PorRevisar);
+    }
 }
 
 #[tokio::test]
@@ -338,8 +516,56 @@ async fn el_texto_conserva_sus_acentos() {
         texto_de(&b, subir(b"\xef\xbb\xbfn\xc3\xb3mina").await).await,
         "nómina"
     );
-    // PostgreSQL no guarda el carácter nulo.
-    assert_eq!(texto_de(&b, subir(b"a\0b").await).await, "a\u{fffd}b");
+    // Cinco valores no son nada en Windows-1252; se conservan como caracteres de control.
+    assert_eq!(
+        texto_de(&b, subir(b"\xf1\x81\x8d\x8f\x90\x9d").await).await,
+        "ñ\u{81}\u{8d}\u{8f}\u{90}\u{9d}"
+    );
+    // «Unicode» en el Bloc de notas es UTF-16.
+    for (marca, a_bytes) in [
+        ([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+        ([0xfe, 0xff], u16::to_be_bytes),
+    ] {
+        let mut bytes = marca.to_vec();
+        bytes.extend("nómina 🙂".encode_utf16().flat_map(a_bytes));
+        assert_eq!(texto_de(&b, subir(&bytes).await).await, "nómina 🙂");
+        falla!(subir(&marca).await, ErrorSubida::Vacio);
+    }
+}
+
+#[tokio::test]
+async fn lo_que_no_es_texto_no_entra() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let ana = sesion(e.ana_ventas);
+    let antes = cuantos_documentos(&b).await;
+
+    for bytes in [
+        &b"a\0b"[..],
+        b"n\xf3mina\0",
+        // UTF-16 con un carácter nulo, y UTF-32.
+        b"\xff\xfea\0\0\0",
+        b"\xff\xfe\0\0a\0\0\0",
+        b"%PDF-1.7\nsolo texto",
+        b"PK\x03\x04 Office o ZIP",
+        b"PK\x05\x06 ZIP sin archivos",
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff\xe0 JPEG",
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 Office antiguo",
+        b"GIF89a",
+        b"\x1f\x8b\x08 gzip",
+        b"7z\xbc\xaf\x27\x1c",
+        b"Rar!\x1a\x07",
+    ] {
+        falla!(
+            subir_texto(&c, &ana, "Nota", bytes, None).await,
+            ErrorSubida::NoEsTexto
+        );
+    }
+
+    assert_eq!(cuantos_documentos(&b).await, antes);
+    assert!(archivos_en(&b.carpeta.0).is_empty());
 }
 
 #[tokio::test]
@@ -364,6 +590,79 @@ async fn vacio_o_demasiado_grande_no_entra() {
 }
 
 #[tokio::test]
+async fn la_fecha_del_primer_fragmento_es_la_local() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let mut c = b.contexto();
+    let mut fechas = Vec::new();
+
+    // Entre estas dos hay 26 horas: nunca están en el mismo día.
+    for zona in ["Etc/GMT+12", "Pacific/Kiritimati"] {
+        c.zona_horaria = zona.to_owned();
+        let subida = subir_texto(&c, &sesion(e.dueno), "Nota", zona.as_bytes(), None)
+            .await
+            .unwrap();
+        let esperada: String =
+            sqlx::query_scalar("SELECT to_char(now() AT TIME ZONE $1, 'YYYY-MM-DD')")
+                .bind(zona)
+                .fetch_one(&b.propietario)
+                .await
+                .unwrap();
+        let primero = fragmentos(&b, subida.documento).await[0].clone();
+        assert!(primero.contains(&esperada), "{zona}: {primero}");
+        fechas.push(esperada);
+    }
+
+    assert_ne!(fechas[0], fechas[1]);
+}
+
+/// Si buscar una copia ajena costara más, el tiempo diría que existe.
+#[tokio::test]
+async fn una_copia_ajena_no_da_mas_trabajo() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let ajena = b"ajena".to_vec();
+    sqlx::query("UPDATE versiones SET huella = $1 WHERE documento_id = $2")
+        .bind(&ajena)
+        .bind(e.factura.id)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    let mut trabajos = Vec::new();
+
+    for huella in [ajena, b"nueva".to_vec()] {
+        // Solo un administrador puede activar la cuenta de llamadas.
+        let mut conexion = b.administrador().await;
+        sqlx::raw_sql("SET track_functions = 'all'; SET ROLE cerebro_app; BEGIN;")
+            .execute(&mut conexion)
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('cerebro.sujeto', $1, true)")
+            .bind(e.luis_ventas.to_string())
+            .execute(&mut conexion)
+            .await
+            .unwrap();
+        let repetido: Option<Uuid> =
+            sqlx::query_scalar("SELECT documento FROM documento_repetido($1, NULL)")
+                .bind(huella)
+                .fetch_optional(&mut conexion)
+                .await
+                .unwrap();
+        assert_eq!(repetido, None);
+        let llamadas: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT funcname::text, calls FROM pg_stat_xact_user_functions ORDER BY funcname",
+        )
+        .fetch_all(&mut conexion)
+        .await
+        .unwrap();
+        assert!(llamadas.contains(&("docs_visibles".to_owned(), 1)));
+        trabajos.push(llamadas);
+    }
+
+    assert_eq!(trabajos[0], trabajos[1]);
+}
+
+#[tokio::test]
 async fn el_titulo_se_revisa() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
@@ -371,7 +670,20 @@ async fn el_titulo_se_revisa() {
     let ana = sesion(e.ana_ventas);
 
     let largo = "ñ".repeat(201);
-    for titulo in ["", "  ", "a\nb", "a\u{0}b", "a\u{9b}b", &largo] {
+    for titulo in [
+        "",
+        "  ",
+        "a\nb",
+        "a\u{0}b",
+        "a\u{9b}b",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{200b}b",
+        "factura\u{202e}fdp.txt",
+        "\u{2800}",
+        "\u{3164}",
+        &largo,
+    ] {
         falla!(
             subir_texto(&c, &ana, titulo, TEXTO, None).await,
             ErrorSubida::Titulo
@@ -510,6 +822,36 @@ async fn sin_original_no_hay_documento() {
     );
 
     assert_eq!(cuantos_documentos(&b).await, antes);
+}
+
+#[tokio::test]
+async fn si_la_base_falla_a_la_mitad_no_queda_nada() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let antes = cuantos_documentos(&b).await;
+    // Falla en el último fragmento, con el documento y la versión ya agregados.
+    sqlx::query("ALTER TABLE fragmentos ADD CHECK (texto NOT LIKE '%FIN%')")
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    let texto = format!("{}FIN", "Renglón.\n".repeat(1000));
+
+    falla!(
+        subir_texto(&c, &sesion(e.ana_ventas), "Nota", texto.as_bytes(), None).await,
+        ErrorSubida::Base(_)
+    );
+
+    let quedaron: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM versiones), (SELECT count(*) FROM documento_areas)",
+    )
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+    assert_eq!(cuantos_documentos(&b).await, antes);
+    assert_eq!(quedaron, (4, 5));
+    // El original se queda: otra subida del mismo contenido puede estar usándolo.
+    assert_eq!(archivos_en(&b.carpeta.0).len(), 1);
 }
 
 // Confirmar
@@ -664,6 +1006,31 @@ async fn solo_se_cambian_areas_de_lo_publicado() {
     }
 }
 
+#[tokio::test]
+async fn hay_un_maximo_de_areas_por_documento() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let dueno = sesion(e.dueno);
+    let nota = subir_texto(&c, &dueno, "Nota", TEXTO, None)
+        .await
+        .unwrap()
+        .documento;
+    let justas = vec![e.ventas; 100];
+    let demasiadas = vec![e.ventas; 101];
+
+    falla!(
+        confirmar(&c, &dueno, nota, &demasiadas).await,
+        ErrorAccion::DemasiadasAreas
+    );
+    confirmar(&c, &dueno, nota, &justas).await.unwrap();
+    falla!(
+        cambiar_areas(&c, &dueno, nota, &demasiadas).await,
+        ErrorAccion::DemasiadasAreas
+    );
+    cambiar_areas(&c, &dueno, nota, &justas).await.unwrap();
+}
+
 // Papelera
 
 #[tokio::test]
@@ -700,70 +1067,99 @@ async fn a_la_papelera_el_dueno_o_el_responsable_de_todas_sus_areas() {
         ErrorAccion::EstadoIncorrecto
     );
 
-    a_papelera(&c, &dueno, e.plan.id).await.unwrap();
-    assert_eq!(como_esta(&b, e.plan.id).await.0, "papelera");
+    dar_area(&b, e.ana_ventas, e.nominas, "responsable").await;
+    a_papelera(&c, &ana, e.plan.id).await.unwrap();
+    let esperado = queda("papelera", [e.ventas, e.nominas]);
+    assert_eq!(como_esta(&b, e.plan.id).await, esperado);
+
+    a_papelera(&c, &dueno, e.factura.id).await.unwrap();
+    assert_eq!(como_esta(&b, e.factura.id).await.0, "papelera");
 }
 
 #[tokio::test]
-async fn por_revisar_solo_lo_descarta_quien_lo_subio() {
+async fn por_revisar_lo_descarta_quien_lo_subio_o_el_dueno() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
     let [ana, luis, dueno] = [e.ana_ventas, e.luis_ventas, e.dueno].map(sesion);
-    let nota = subir_texto(&c, &luis, "Nota", TEXTO, None)
-        .await
-        .unwrap()
-        .documento;
 
-    falla!(a_papelera(&c, &ana, nota).await, ErrorAccion::NoEncontrado);
-    falla!(
-        a_papelera(&c, &dueno, nota).await,
-        ErrorAccion::EstadoIncorrecto
-    );
-    assert_eq!(como_esta(&b, nota).await, queda("por_revisar", []));
+    for (autor, quien) in [
+        (&luis, &luis),
+        (&luis, &dueno),
+        (&sesion_de_ia(e.ia_ventas), &dueno),
+    ] {
+        let nota = subir_texto(&c, autor, "Nota", TEXTO, None)
+            .await
+            .unwrap()
+            .documento;
+        falla!(a_papelera(&c, &ana, nota).await, ErrorAccion::NoEncontrado);
+        assert_eq!(como_esta(&b, nota).await, queda("por_revisar", []));
 
-    a_papelera(&c, &luis, nota).await.unwrap();
-    assert_eq!(como_esta(&b, nota).await, queda("papelera", []));
+        a_papelera(&c, quien, nota).await.unwrap();
+        assert_eq!(como_esta(&b, nota).await, queda("papelera", []));
+    }
 }
 
 // Restaurar
 
 #[tokio::test]
-async fn solo_el_dueno_restaura_y_vuelve_a_revision() {
+async fn solo_el_dueno_restaura_y_queda_como_estaba() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let [ana, dueno] = [e.ana_ventas, e.dueno].map(sesion);
+
+    // Publicado: Ana lo ve pero no puede; el dueño puede, pero no hay qué restaurar.
+    falla!(
+        restaurar(&c, &ana, e.cotizacion.id).await,
+        ErrorAccion::SinPermiso
+    );
+    falla!(
+        restaurar(&c, &dueno, e.cotizacion.id).await,
+        ErrorAccion::EstadoIncorrecto
+    );
+
+    let nota = subir_texto(&c, &sesion(e.luis_ventas), "Nota", TEXTO, None)
+        .await
+        .unwrap()
+        .documento;
+    for (documento, estado) in [
+        (e.plan.id, queda("listo", [e.ventas, e.nominas])),
+        (nota, queda("por_revisar", [])),
+    ] {
+        assert_eq!(como_esta(&b, documento).await, estado);
+        a_papelera(&c, &dueno, documento).await.unwrap();
+        falla!(
+            restaurar(&c, &ana, documento).await,
+            ErrorAccion::NoEncontrado
+        );
+        assert_eq!(como_esta(&b, documento).await.0, "papelera");
+
+        restaurar(&c, &dueno, documento).await.unwrap();
+        assert_eq!(como_esta(&b, documento).await, estado);
+    }
+}
+
+/// Lo que el dueño movió a un área más cerrada no vuelve a la anterior por la papelera.
+#[tokio::test]
+async fn restaurar_no_deja_que_quien_subio_elija_otra_area() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
     let [ana, dueno] = [e.ana_ventas, e.dueno].map(sesion);
     let documento = e.cotizacion.id;
-
-    // Publicado: Ana lo ve pero no puede; el dueño puede, pero no hay qué restaurar.
-    falla!(
-        restaurar(&c, &ana, documento).await,
-        ErrorAccion::SinPermiso
-    );
-    falla!(
-        restaurar(&c, &dueno, documento).await,
-        ErrorAccion::EstadoIncorrecto
-    );
-
-    a_papelera(&c, &ana, documento).await.unwrap();
-    falla!(
-        restaurar(&c, &ana, documento).await,
-        ErrorAccion::NoEncontrado
-    );
-    assert_eq!(como_esta(&b, documento).await.0, "papelera");
-
-    restaurar(&c, &dueno, documento).await.unwrap();
-    assert_eq!(
-        como_esta(&b, documento).await,
-        queda("por_revisar", [e.ventas])
-    );
-
-    // Al confirmarlo de nuevo no conserva las áreas que tenía.
-    confirmar(&c, &dueno, documento, &[e.compras])
+    cambiar_areas(&c, &dueno, documento, &[e.nominas])
         .await
         .unwrap();
-    assert_eq!(como_esta(&b, documento).await, queda("listo", [e.compras]));
+    a_papelera(&c, &dueno, documento).await.unwrap();
+    restaurar(&c, &dueno, documento).await.unwrap();
+
+    falla!(
+        confirmar(&c, &ana, documento, &[e.ventas]).await,
+        ErrorAccion::NoEncontrado
+    );
+
+    assert_eq!(como_esta(&b, documento).await, queda("listo", [e.nominas]));
 }
 
 // Para todas las acciones
@@ -792,8 +1188,8 @@ async fn una_ia_responsable_sube_pero_no_decide() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
-    let externa = ia(&b, "externa", true, &[]).await;
-    let local = ia(&b, "local", false, &[]).await;
+    let externa = ia(&b, "externa", true).await;
+    let local = ia(&b, "local", false).await;
 
     for sujeto in [externa, local] {
         dar_area(&b, sujeto, e.ventas, "responsable").await;
@@ -1049,7 +1445,8 @@ async fn la_api_explica_por_que_no_acepta_una_nota() {
     let ruta = "/api/documentos?titulo=Lista";
     let titulo_malo = error(
         StatusCode::UNPROCESSABLE_ENTITY,
-        "El título no puede estar vacío, pasar de 200 caracteres ni tener saltos de línea.",
+        "El título no puede estar vacío, pasar de 200 caracteres ni tener saltos de línea o \
+         caracteres invisibles.",
     );
     let mal_escrita = error(StatusCode::BAD_REQUEST, "La petición está mal escrita.");
 
@@ -1064,6 +1461,13 @@ async fn la_api_explica_por_que_no_acepta_una_nota() {
     assert_eq!(
         ana.post(ruta, vec![b'a'; TAMANO_MAXIMO + 1]).await,
         muy_grande
+    );
+    assert_eq!(
+        ana.post(ruta, "%PDF-1.7").await,
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Por ahora aquí solo se aceptan notas de texto."
+        )
     );
     // Sin tamaño anunciado, el límite se aplica al ir leyendo.
     let trozos = (0..11).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 1024 * 1024]));
@@ -1130,7 +1534,7 @@ async fn sin_permiso_no_se_lee_el_archivo() {
 async fn la_api_cambia_estados_y_areas() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
-    let dueno = Cliente::nuevo(&b, e.dueno, false).await;
+    let dueno = Cliente::nuevo(&b, e.dueno, true).await;
     let luis = Cliente::nuevo(&b, e.luis_ventas, true).await;
     let hecho = (StatusCode::NO_CONTENT, Value::Null);
     let (_, nota) = luis.post("/api/documentos?titulo=Nota", TEXTO).await;
@@ -1140,11 +1544,76 @@ async fn la_api_cambia_estados_y_areas() {
         ("confirmar", vec![e.ventas], queda("listo", [e.ventas])),
         ("areas", vec![e.compras], queda("listo", [e.compras])),
         ("papelera", vec![], queda("papelera", [e.compras])),
-        ("restaurar", vec![], queda("por_revisar", [e.compras])),
+        ("restaurar", vec![], queda("listo", [e.compras])),
     ] {
         assert_eq!(dueno.accion(accion, nota, &areas).await, hecho, "{accion}");
         assert_eq!(como_esta(&b, nota).await, estado, "{accion}");
     }
+}
+
+/// Un token sin «puede subir» es de solo lectura. No dice si el documento existe.
+#[tokio::test]
+async fn un_token_de_solo_lectura_no_cambia_nada() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let dueno = Cliente::nuevo(&b, e.dueno, false).await;
+    let prohibido = error(StatusCode::FORBIDDEN, "No tienes permiso para hacer eso.");
+
+    for accion in ACCIONES {
+        for documento in [e.cotizacion.id, Uuid::new_v4()] {
+            let respuesta = dueno.accion(accion, documento, &[e.compras]).await;
+            assert_eq!(respuesta, prohibido, "{accion}");
+        }
+    }
+
+    let esperado = queda("listo", [e.ventas]);
+    assert_eq!(como_esta(&b, e.cotizacion.id).await, esperado);
+}
+
+/// Un cuerpo que, justo antes de llegar, ejecuta esa orden en la base.
+fn cuerpo_tras(b: &BasePrueba, orden: &'static str, bytes: Vec<u8>) -> Body {
+    let propietario = b.propietario.clone();
+    Body::from_stream(futures_util::stream::once(async move {
+        sqlx::query(orden).execute(&propietario).await.unwrap();
+        Ok::<_, std::io::Error>(bytes)
+    }))
+}
+
+/// El token se comprueba al recibir la petición y otra vez al ejecutarla.
+#[tokio::test]
+async fn lo_que_cambia_mientras_llega_el_cuerpo_cuenta() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let antes = cuantos_documentos(&b).await;
+    let sin_sesion = error(StatusCode::UNAUTHORIZED, "El token falta o no es válido.");
+    let prohibido = error(StatusCode::FORBIDDEN, "No tienes permiso para hacer eso.");
+
+    for (orden, esperada) in [
+        ("UPDATE tokens SET revocado = true", &sin_sesion),
+        ("UPDATE tokens SET vence = now()", &sin_sesion),
+        ("UPDATE tokens SET puede_subir = false", &prohibido),
+    ] {
+        let subida = Cliente::nuevo(&b, e.ana_ventas, true).await;
+        let cuerpo = cuerpo_tras(&b, orden, TEXTO.to_vec());
+        let respuesta = subida.post("/api/documentos?titulo=Nota", cuerpo).await;
+        assert_eq!(&respuesta, esperada, "{orden}");
+
+        for (accion, documento) in [("areas", e.cotizacion.id), ("confirmar", Uuid::new_v4())] {
+            let dueno = Cliente::nuevo(&b, e.dueno, true).await;
+            let cuerpo = json!({ "areas": [e.compras] }).to_string().into_bytes();
+            let respuesta = dueno
+                .post(
+                    &format!("/api/documentos/{documento}/{accion}"),
+                    cuerpo_tras(&b, orden, cuerpo),
+                )
+                .await;
+            assert_eq!(&respuesta, esperada, "{accion}: {orden}");
+        }
+    }
+
+    assert_eq!(cuantos_documentos(&b).await, antes);
+    let esperado = queda("listo", [e.ventas]);
+    assert_eq!(como_esta(&b, e.cotizacion.id).await, esperado);
 }
 
 #[tokio::test]
@@ -1194,6 +1663,27 @@ async fn la_api_distingue_ajeno_prohibido_y_a_destiempo() {
             .await,
         error(StatusCode::UNPROCESSABLE_ENTITY, "Esa área no existe.")
     );
+    let sin_tipo = Request::post(&areas_ruta)
+        .header(header::AUTHORIZATION, format!("Bearer {}", dueno.token))
+        .body(Body::from(r#"{"areas":[]}"#))
+        .unwrap();
+    assert_eq!(
+        responder(&dueno.contexto, sin_tipo).await,
+        error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Falta la cabecera «Content-Type: application/json»."
+        )
+    );
+    for cuantas in [101, 1000] {
+        let demasiadas = vec![e.compras; cuantas];
+        assert_eq!(
+            dueno.accion("areas", e.cotizacion.id, &demasiadas).await,
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Elige como máximo 100 áreas."
+            )
+        );
+    }
     for cuerpo in ["", "{}", "no es json", r#"{"areas":["ventas"]}"#] {
         assert_eq!(
             dueno.post(&areas_ruta, cuerpo).await,

@@ -3,9 +3,12 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+const ABANDONADO: Duration = Duration::from_hours(24);
 
 #[derive(Clone)]
 pub struct Originales {
@@ -27,6 +30,28 @@ impl Originales {
         }
     }
 
+    pub fn carpeta(&self) -> &Path {
+        &self.carpeta
+    }
+
+    /// Comprueba al arrancar que se pueda escribir y borrar, y quita lo que dejaron a medias
+    /// las subidas interrumpidas.
+    pub fn preparar(&self) -> io::Result<()> {
+        crear_carpeta(&self.carpeta)?;
+        let prueba = Temporal::en(&self.carpeta);
+        crear_archivo(&prueba.0)?.write_all(b"prueba")?;
+        fs::remove_file(&prueba.0)?;
+
+        borrar_abandonados(&self.carpeta)?;
+        for grupo in fs::read_dir(&self.carpeta)? {
+            let grupo = grupo?;
+            if grupo.file_type()?.is_dir() {
+                borrar_abandonados(&grupo.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Espera al disco: desde código asíncrono se llama con `spawn_blocking`.
     pub fn guardar(&self, bytes: &[u8]) -> io::Result<Guardado> {
         let huella = Sha256::digest(bytes).to_vec();
@@ -34,27 +59,25 @@ impl Originales {
         let grupo = &nombre[..2];
         let ruta_relativa = format!("{grupo}/{nombre}");
         let carpeta = self.carpeta.join(grupo);
-        fs::create_dir_all(&carpeta)?;
+        crear_carpeta(&carpeta)?;
 
-        // Se escribe aunque ya esté guardado: si no, la rapidez diría que alguien más lo
-        // tenía. Va en la misma carpeta porque `rename` no cruza de un disco a otro.
-        let temporal = Temporal(carpeta.join(format!(".{}", Uuid::new_v4())));
-        let mut archivo = File::create_new(&temporal.0)?;
+        // Va en la misma carpeta porque `rename` no cruza de un disco a otro.
+        let temporal = Temporal::en(&carpeta);
+        let mut archivo = crear_archivo(&temporal.0)?;
         archivo.write_all(bytes)?;
         archivo.sync_all()?;
         drop(archivo);
 
+        // Se reemplaza aunque ya esté: el que está podría haberse dañado, y saltarse el paso
+        // diría, por la rapidez, que alguien más lo tenía.
         let destino = carpeta.join(&nombre);
-        let esta_completo = || {
-            fs::metadata(&destino)
-                .is_ok_and(|datos| usize::try_from(datos.len()) == Ok(bytes.len()))
-        };
-        if !esta_completo()
-            && let Err(error) = fs::rename(&temporal.0, &destino)
-            // En Windows falla si otra subida del mismo contenido lo pone a la vez.
-            && !esta_completo()
-        {
-            return Err(error);
+        if let Err(error) = fs::rename(&temporal.0, &destino) {
+            // Windows no lo permite si otro programa lo tiene abierto, o si otra subida del
+            // mismo contenido lo pone a la vez. Sirve el que está si de verdad es el mismo.
+            let esta_sano = fs::read(&destino).is_ok_and(|guardado| guardado == bytes);
+            if !esta_sano {
+                return Err(error);
+            }
         }
         // En Linux, el nombre nuevo queda firme al sincronizar la carpeta.
         #[cfg(unix)]
@@ -66,8 +89,56 @@ impl Originales {
     }
 }
 
+/// En un servidor compartido, solo entra el usuario del cerebro.
+fn crear_carpeta(ruta: &Path) -> io::Result<()> {
+    let mut opciones = fs::DirBuilder::new();
+    opciones.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut opciones, 0o700);
+    opciones.create(ruta)
+}
+
+fn crear_archivo(ruta: &Path) -> io::Result<File> {
+    let mut opciones = File::options();
+    opciones.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opciones, 0o600);
+    opciones.open(ruta)
+}
+
+/// Solo toca archivos con nombre de temporal. Los de menos de un día pueden estar en uso.
+fn borrar_abandonados(carpeta: &Path) -> io::Result<()> {
+    for entrada in fs::read_dir(carpeta)? {
+        let entrada = entrada?;
+        let es_temporal = entrada
+            .file_name()
+            .to_str()
+            .and_then(|nombre| nombre.strip_prefix('.')?.parse::<Uuid>().ok())
+            .is_some();
+        if !es_temporal {
+            continue;
+        }
+        let datos = entrada.metadata()?;
+        let abandonado = datos.is_file()
+            && datos
+                .modified()?
+                .elapsed()
+                .is_ok_and(|edad| edad > ABANDONADO);
+        if abandonado {
+            fs::remove_file(entrada.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Se borra al soltarse, salvo que ya se haya movido a su lugar.
 struct Temporal(PathBuf);
+
+impl Temporal {
+    fn en(carpeta: &Path) -> Self {
+        Self(carpeta.join(format!(".{}", Uuid::new_v4())))
+    }
+}
 
 impl Drop for Temporal {
     fn drop(&mut self) {
@@ -114,20 +185,17 @@ mod tests {
     }
 
     #[test]
-    fn conserva_el_que_ya_esta_y_repone_el_incompleto() {
+    fn repone_el_danado_aunque_mida_lo_mismo() {
         let datos = Carpeta::crear();
         let originales = Originales::en(&datos.0);
         originales.guardar(b"hola").unwrap();
         let archivo = datos.0.join("originales").join(HOLA);
 
-        // Mismo tamaño: no se toca.
-        fs::write(&archivo, b"HOLA").unwrap();
-        originales.guardar(b"hola").unwrap();
-        assert_eq!(fs::read(&archivo).unwrap(), b"HOLA");
-
-        fs::write(&archivo, b"ho").unwrap();
-        originales.guardar(b"hola").unwrap();
-        assert_eq!(fs::read(&archivo).unwrap(), b"hola");
+        for danado in [&b"HOLA"[..], b"ho"] {
+            fs::write(&archivo, danado).unwrap();
+            originales.guardar(b"hola").unwrap();
+            assert_eq!(fs::read(&archivo).unwrap(), b"hola");
+        }
         assert_eq!(fs::read_dir(archivo.parent().unwrap()).unwrap().count(), 1);
     }
 
@@ -150,14 +218,84 @@ mod tests {
         }
     }
 
-    /// Otro programa, como un antivirus, puede tener abierto el archivo.
+    /// Otro programa, como un antivirus, puede tener el archivo abierto e impedir que se
+    /// reemplace. Basta con el que está si de verdad es el mismo.
+    #[cfg(windows)]
     #[test]
-    fn un_archivo_abierto_no_impide_volver_a_guardarlo() {
+    fn un_archivo_ocupado_sirve_solo_si_esta_sano() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SOLO_COMPARTE_LECTURA: u32 = 1;
+
         let datos = Carpeta::crear();
         let originales = Originales::en(&datos.0);
         originales.guardar(b"hola").unwrap();
+        let archivo = datos.0.join("originales").join(HOLA);
+        let ocupar = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SOLO_COMPARTE_LECTURA)
+                .open(&archivo)
+                .unwrap()
+        };
 
-        let _abierto = fs::File::open(datos.0.join("originales").join(HOLA)).unwrap();
+        let ocupado = ocupar();
         originales.guardar(b"hola").unwrap();
+        drop(ocupado);
+
+        fs::write(&archivo, b"HOLA").unwrap();
+        let _ocupado = ocupar();
+        assert!(originales.guardar(b"hola").is_err());
+        assert_eq!(fs::read_dir(archivo.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// En un servidor compartido, los demás usuarios no deben leer los archivos.
+    #[cfg(unix)]
+    #[test]
+    fn solo_el_usuario_del_cerebro_entra() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let datos = Carpeta::crear();
+        Originales::en(&datos.0).guardar(b"hola").unwrap();
+
+        for (ruta, esperado) in [
+            ("originales".to_owned(), 0o700),
+            ("originales/b2".to_owned(), 0o700),
+            (format!("originales/{HOLA}"), 0o600),
+        ] {
+            let modo = fs::metadata(datos.0.join(&ruta))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(modo & 0o777, esperado, "{ruta}");
+        }
+    }
+
+    #[test]
+    fn preparar_quita_solo_los_temporales_viejos() {
+        let datos = Carpeta::crear();
+        let originales = Originales::en(&datos.0);
+        originales.preparar().unwrap();
+        assert_eq!(fs::read_dir(originales.carpeta()).unwrap().count(), 0);
+        originales.guardar(b"hola").unwrap();
+        let grupo = originales.carpeta().join("b2");
+        let original = originales.carpeta().join(HOLA);
+        let [viejo, reciente] = [(); 2].map(|()| grupo.join(format!(".{}", Uuid::new_v4())));
+        let suelto = originales.carpeta().join(format!(".{}", Uuid::new_v4()));
+        let ajeno = grupo.join(".nota");
+        let hace_dos_dias = std::time::SystemTime::now() - 2 * ABANDONADO;
+        for ruta in [&viejo, &suelto, &ajeno, &original] {
+            let archivo = File::options()
+                .append(true)
+                .create(true)
+                .open(ruta)
+                .unwrap();
+            archivo.set_modified(hace_dos_dias).unwrap();
+        }
+        fs::write(&reciente, "en uso").unwrap();
+
+        originales.preparar().unwrap();
+
+        assert!(!viejo.exists() && !suelto.exists());
+        assert!(reciente.exists() && ajeno.exists() && original.exists());
     }
 }

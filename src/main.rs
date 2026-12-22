@@ -6,7 +6,7 @@ use anyhow::{Context, anyhow, bail};
 use cerebro::administracion::{Administracion, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
 use cerebro::contexto::Contexto;
-use cerebro::{api, preparar};
+use cerebro::{api, preparar, servidor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -32,7 +32,8 @@ Administración:
       Sin --local, la IA se trata como externa
   sujeto lista
   token crear <sujeto> --dias <número> [--puede-subir]
-      Muestra el token una sola vez
+      Muestra el token una sola vez. Sin --puede-subir es de solo lectura: con él
+      también se confirma, se cambian áreas, se manda a la papelera y se restaura
   token revocar <identificador del token>
   token lista
 
@@ -190,8 +191,12 @@ async fn servir(config: &Config) -> anyhow::Result<()> {
     let puerta = TcpListener::bind(config.escucha)
         .await
         .with_context(|| format!("no se pudo escuchar en {}", config.escucha))?;
+    println!(
+        "Los originales se guardan en {}",
+        contexto.originales.carpeta().display()
+    );
     println!("Cerebro atendiendo en http://{}", config.escucha);
-    axum::serve(puerta, api::rutas(contexto)).await?;
+    servidor::atender(puerta, api::rutas(contexto), config).await;
     Ok(())
 }
 

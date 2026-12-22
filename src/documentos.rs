@@ -1,11 +1,11 @@
 //! Lo que entra al cerebro: subir, confirmar, cambiar de área, papelera y restaurar.
 //!
-//! Quién puede hacer cada cosa lo deciden las funciones de la base (0004). Aquí solo se
-//! comprueba lo que la base no sabe: si el token permite subir.
+//! Quién puede hacer cada cosa lo deciden las funciones de la base (0004). `escribir_sesion`
+//! comprueba antes que el token siga vigente y permita hacer cambios.
 
 use std::io;
 
-use encoding_rs::WINDOWS_1252;
+use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use serde::Serialize;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
@@ -14,11 +14,13 @@ use uuid::Uuid;
 
 use crate::contexto::Contexto;
 use crate::fragmentar::{Fragmento, fragmentar};
+use crate::nombres;
 use crate::originales::Guardado;
-use crate::sesion::Sesion;
+use crate::sesion::{ErrorSesion, Sesion};
 
 pub const TAMANO_MAXIMO: usize = 10 * 1024 * 1024;
 const TITULO_MAXIMO: usize = 200;
+const AREAS_MAXIMAS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,12 +39,19 @@ pub struct Subida {
 
 #[derive(Debug)]
 pub enum ErrorSubida {
-    SinPermiso,
+    Sesion(ErrorSesion),
     Titulo,
     Vacio,
     DemasiadoGrande,
+    NoEsTexto,
     Archivo(io::Error),
     Base(sqlx::Error),
+}
+
+impl From<ErrorSesion> for ErrorSubida {
+    fn from(error: ErrorSesion) -> Self {
+        Self::Sesion(error)
+    }
 }
 
 impl From<sqlx::Error> for ErrorSubida {
@@ -53,14 +62,22 @@ impl From<sqlx::Error> for ErrorSubida {
 
 #[derive(Debug)]
 pub enum ErrorAccion {
+    Sesion(ErrorSesion),
     /// No existe o no lo puede ver: no se dice cuál.
     NoEncontrado,
     SinPermiso,
     EstadoIncorrecto,
     SinAreas,
+    DemasiadasAreas,
     /// Solo lo recibe el dueño; a los demás les falta permiso exista o no.
     AreaInexistente,
     Base(sqlx::Error),
+}
+
+impl From<ErrorSesion> for ErrorAccion {
+    fn from(error: ErrorSesion) -> Self {
+        Self::Sesion(error)
+    }
 }
 
 impl From<sqlx::Error> for ErrorAccion {
@@ -69,8 +86,8 @@ impl From<sqlx::Error> for ErrorAccion {
     }
 }
 
-/// Guarda una nota. Queda publicada solo si quien la sube es responsable del área; si no,
-/// espera en «por revisar», también cuando el área pedida es ajena o no existe.
+/// Guarda una nota. Queda publicada solo si quien la sube es el dueño o responsable del
+/// área; si no, espera en «por revisar», también cuando el área pedida es ajena o no existe.
 pub async fn subir_texto(
     contexto: &Contexto,
     sesion: &Sesion,
@@ -79,15 +96,11 @@ pub async fn subir_texto(
     area: Option<Uuid>,
 ) -> Result<Subida, ErrorSubida> {
     if !sesion.puede_subir {
-        return Err(ErrorSubida::SinPermiso);
+        return Err(ErrorSesion::SinPermiso.into());
     }
-    let titulo = titulo.trim();
-    if titulo.is_empty()
-        || titulo.contains(char::is_control)
-        || titulo.chars().count() > TITULO_MAXIMO
-    {
-        return Err(ErrorSubida::Titulo);
-    }
+    let titulo = nombres::limpiar(titulo)
+        .filter(|titulo| titulo.chars().count() <= TITULO_MAXIMO)
+        .ok_or(ErrorSubida::Titulo)?;
     if bytes.len() > TAMANO_MAXIMO {
         return Err(ErrorSubida::DemasiadoGrande);
     }
@@ -96,7 +109,7 @@ pub async fn subir_texto(
     let contenido = bytes.to_vec();
     // Leer, dividir y escribir en disco detendría las demás peticiones.
     let (guardado, fragmentos) = tokio::task::spawn_blocking(move || {
-        let texto = leer_texto(&contenido);
+        let texto = leer_texto(&contenido).ok_or(ErrorSubida::NoEsTexto)?;
         if texto.trim().is_empty() {
             return Err(ErrorSubida::Vacio);
         }
@@ -108,19 +121,18 @@ pub async fn subir_texto(
     .await
     .map_err(|error| ErrorSubida::Archivo(error.into()))??;
 
-    let mut tx = contexto.bases.escribir_como(sesion.sujeto).await?;
-    if let Some(subida) = ya_visible(&mut tx, &guardado.huella).await? {
+    // Si algo falla de aquí en adelante, el original se queda: puede ser el de otra subida.
+    let mut tx = contexto.bases.escribir_sesion(sesion).await?;
+    if let Some(subida) = repetida(&mut tx, &guardado.huella, area).await? {
         return Ok(subida);
     }
-    let documento = agregar(
-        &mut tx,
-        sesion.sujeto,
+    let nota = Nota {
         titulo,
-        &guardado,
-        bytes.len(),
-        fragmentos,
-    )
-    .await?;
+        guardado: &guardado,
+        tamano: bytes.len(),
+        zona_horaria: &contexto.zona_horaria,
+    };
+    let documento = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
     let estado = publicar(&mut tx, documento, area).await?;
     tx.commit().await?;
     Ok(Subida {
@@ -130,29 +142,49 @@ pub async fn subir_texto(
     })
 }
 
-fn leer_texto(bytes: &[u8]) -> String {
-    // La marca que agrega el Bloc de notas no es parte del texto.
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let texto = match str::from_utf8(bytes) {
-        Ok(texto) => texto.into(),
-        Err(_) => WINDOWS_1252.decode_without_bom_handling(bytes).0,
-    };
-    // PostgreSQL no admite el carácter nulo. El original lo conserva.
-    texto.replace('\0', "\u{fffd}")
+/// Cómo empiezan los archivos que no son texto aunque no tengan caracteres nulos.
+const NO_SON_TEXTO: [&[u8]; 10] = [
+    b"%PDF-",
+    // ZIP, y con él Word, Excel y PowerPoint. El segundo es el de uno vacío.
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",                     // JPEG
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", // Office anterior a 2007
+    b"GIF8",
+    b"\x1f\x8b", // gzip
+    b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07",
+];
+
+/// `None` si no parece texto. Lo es si trae la marca de UTF-8 o UTF-16, si es UTF-8 válido
+/// o, en otro caso, se toma como Windows-1252.
+fn leer_texto(bytes: &[u8]) -> Option<String> {
+    if NO_SON_TEXTO.iter().any(|inicio| bytes.starts_with(inicio)) {
+        return None;
+    }
+    let (codificacion, marca) = Encoding::for_bom(bytes).unwrap_or_else(|| {
+        let es_utf8 = str::from_utf8(bytes).is_ok();
+        (if es_utf8 { UTF_8 } else { WINDOWS_1252 }, 0)
+    });
+    // La marca no es parte del texto.
+    let (texto, _) = codificacion.decode_without_bom_handling(&bytes[marca..]);
+    // Un texto no tiene caracteres nulos, y PostgreSQL tampoco los admite.
+    (!texto.contains('\0')).then(|| texto.into_owned())
 }
 
-/// Un documento con ese contenido que este sujeto ya puede ver, sin contar la papelera.
-/// La base oculta los ajenos, así que no se sabe si existen.
-async fn ya_visible(tx: &mut PgConnection, huella: &[u8]) -> sqlx::Result<Option<Subida>> {
-    let fila: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT d.id, d.estado = 'listo'
-         FROM versiones v JOIN documentos d ON d.id = v.documento_id
-         WHERE v.huella = $1 AND v.vigente AND d.estado IN ('listo', 'por_revisar')
-         ORDER BY d.estado = 'listo' DESC, d.creado, d.id LIMIT 1",
-    )
-    .bind(huella)
-    .fetch_optional(tx)
-    .await?;
+/// El documento que ya tiene ese contenido en el área a la que va, si lo hay.
+async fn repetida(
+    tx: &mut PgConnection,
+    huella: &[u8],
+    pedida: Option<Uuid>,
+) -> sqlx::Result<Option<Subida>> {
+    let fila: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT documento, publicado FROM documento_repetido($1, $2)")
+            .bind(huella)
+            .bind(pedida)
+            .fetch_optional(tx)
+            .await?;
     Ok(fila.map(|(documento, publicado)| Subida {
         documento,
         estado: if publicado {
@@ -164,13 +196,18 @@ async fn ya_visible(tx: &mut PgConnection, huella: &[u8]) -> sqlx::Result<Option
     }))
 }
 
+struct Nota<'a> {
+    titulo: &'a str,
+    guardado: &'a Guardado,
+    tamano: usize,
+    zona_horaria: &'a str,
+}
+
 /// Agrega el documento «por revisar», con su versión y sus fragmentos.
 async fn agregar(
     tx: &mut PgConnection,
     sujeto: Uuid,
-    titulo: &str,
-    guardado: &Guardado,
-    tamano: usize,
+    nota: Nota<'_>,
     fragmentos: Vec<Fragmento>,
 ) -> sqlx::Result<Uuid> {
     let [documento, version] = [(); 2].map(|()| Uuid::new_v4());
@@ -178,7 +215,7 @@ async fn agregar(
         "INSERT INTO documentos (id, titulo, clase, subido_por) VALUES ($1, $2, 'archivo', $3)",
     )
     .bind(documento)
-    .bind(titulo)
+    .bind(nota.titulo)
     .bind(sujeto)
     .execute(&mut *tx)
     .await?;
@@ -189,9 +226,9 @@ async fn agregar(
     )
     .bind(version)
     .bind(documento)
-    .bind(&guardado.huella)
-    .bind(tamano as i64)
-    .bind(&guardado.ruta_relativa)
+    .bind(&nota.guardado.huella)
+    .bind(nota.tamano as i64)
+    .bind(&nota.guardado.ruta_relativa)
     .execute(&mut *tx)
     .await?;
 
@@ -200,15 +237,18 @@ async fn agregar(
         "INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
          SELECT $1, $2, $3, 0, '{}',
                 format(E'%s\\nNota de texto, subida el %s por %s',
-                       $4, to_char(now(), 'YYYY-MM-DD'), mi_nombre())",
+                       $4, to_char(now() AT TIME ZONE $5, 'YYYY-MM-DD'), mi_nombre())",
     )
     .bind(Uuid::new_v4())
     .bind(version)
     .bind(documento)
-    .bind(titulo)
+    .bind(nota.titulo)
+    .bind(nota.zona_horaria)
     .execute(&mut *tx)
     .await?;
 
+    // Todos en una sola orden. Casi todo lo que tarda es PostgreSQL preparando el texto para
+    // buscarlo en español.
     let ids: Vec<Uuid> = fragmentos.iter().map(|_| Uuid::new_v4()).collect();
     let ordenes: Vec<i32> = fragmentos.iter().map(|f| f.orden).collect();
     let ubicaciones: Vec<String> = fragmentos.iter().map(|f| f.ubicacion.to_string()).collect();
@@ -263,6 +303,7 @@ pub async fn confirmar(
     documento: Uuid,
     areas: &[Uuid],
 ) -> Result<(), ErrorAccion> {
+    comprobar_cantidad(areas)?;
     let accion = sqlx::query_scalar("SELECT confirmar_documento($1, $2)")
         .bind(documento)
         .bind(areas);
@@ -276,6 +317,7 @@ pub async fn cambiar_areas(
     documento: Uuid,
     areas: &[Uuid],
 ) -> Result<(), ErrorAccion> {
+    comprobar_cantidad(areas)?;
     let accion = sqlx::query_scalar("SELECT cambiar_areas_documento($1, $2)")
         .bind(documento)
         .bind(areas);
@@ -291,7 +333,7 @@ pub async fn a_papelera(
     pedir(contexto, sesion, accion).await
 }
 
-/// Saca de la papelera. Vuelve a «por revisar», no a donde estaba publicado.
+/// Saca de la papelera. Queda como estaba: publicado en sus áreas o «por revisar».
 pub async fn restaurar(
     contexto: &Contexto,
     sesion: &Sesion,
@@ -301,12 +343,19 @@ pub async fn restaurar(
     pedir(contexto, sesion, accion).await
 }
 
+fn comprobar_cantidad(areas: &[Uuid]) -> Result<(), ErrorAccion> {
+    if areas.len() > AREAS_MAXIMAS {
+        return Err(ErrorAccion::DemasiadasAreas);
+    }
+    Ok(())
+}
+
 async fn pedir(
     contexto: &Contexto,
     sesion: &Sesion,
     accion: QueryScalar<'_, Postgres, String, PgArguments>,
 ) -> Result<(), ErrorAccion> {
-    let mut tx = contexto.bases.escribir_como(sesion.sujeto).await?;
+    let mut tx = contexto.bases.escribir_sesion(sesion).await?;
     let resultado = accion.fetch_one(&mut *tx).await?;
     tx.commit().await?;
     match resultado.as_str() {

@@ -23,6 +23,11 @@ pub enum ErrorApi {
     /// Se entiende, pero lo que trae no sirve. Lleva la explicación.
     NoValido(&'static str),
     DemasiadoGrande,
+    SinTipoJson,
+    /// El cuerpo no terminó de llegar a tiempo.
+    Tardanza,
+    /// Ya hay tantas subidas como se pueden atender.
+    MuchasSubidas,
     /// No se pudo guardar el original.
     DiscoCaido,
     BaseCaida,
@@ -40,6 +45,7 @@ impl From<ErrorSesion> for ErrorApi {
     fn from(error: ErrorSesion) -> Self {
         match error {
             ErrorSesion::Invalido => Self::SinSesion,
+            ErrorSesion::SinPermiso => Self::SinPermiso,
             ErrorSesion::Base(causa) => Self::base_caida("La validación de un token", &causa),
         }
     }
@@ -48,10 +54,14 @@ impl From<ErrorSesion> for ErrorApi {
 impl From<ErrorSubida> for ErrorApi {
     fn from(error: ErrorSubida) -> Self {
         match error {
-            ErrorSubida::SinPermiso => Self::SinPermiso,
+            ErrorSubida::Sesion(error) => error.into(),
             ErrorSubida::Titulo => Self::NoValido(
-                "El título no puede estar vacío, pasar de 200 caracteres ni tener saltos de línea.",
+                "El título no puede estar vacío, pasar de 200 caracteres ni tener saltos de línea o \
+                 caracteres invisibles.",
             ),
+            ErrorSubida::NoEsTexto => {
+                Self::NoValido("Por ahora aquí solo se aceptan notas de texto.")
+            }
             ErrorSubida::Vacio => Self::NoValido("El archivo está vacío."),
             ErrorSubida::DemasiadoGrande => Self::DemasiadoGrande,
             ErrorSubida::Archivo(causa) => {
@@ -66,9 +76,11 @@ impl From<ErrorSubida> for ErrorApi {
 impl From<ErrorAccion> for ErrorApi {
     fn from(error: ErrorAccion) -> Self {
         match error {
+            ErrorAccion::Sesion(error) => error.into(),
             ErrorAccion::NoEncontrado => Self::NoEncontrado,
             ErrorAccion::SinPermiso => Self::SinPermiso,
             ErrorAccion::EstadoIncorrecto => Self::EstadoIncorrecto,
+            ErrorAccion::DemasiadasAreas => Self::NoValido("Elige como máximo 100 áreas."),
             ErrorAccion::SinAreas => Self::NoValido("Elige al menos un área."),
             ErrorAccion::AreaInexistente => Self::NoValido("Esa área no existe."),
             ErrorAccion::Base(causa) => Self::base_caida("Un cambio de documento", &causa),
@@ -110,6 +122,22 @@ impl IntoResponse for ErrorApi {
             Self::DemasiadoGrande => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 cuerpo("El archivo pasa del límite de 10 MB."),
+            )
+                .into_response(),
+            Self::SinTipoJson => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                cuerpo("Falta la cabecera «Content-Type: application/json»."),
+            )
+                .into_response(),
+            Self::Tardanza => (
+                StatusCode::REQUEST_TIMEOUT,
+                cuerpo("La petición tardó demasiado en llegar."),
+            )
+                .into_response(),
+            Self::MuchasSubidas => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "5")],
+                cuerpo("Hay demasiadas subidas a la vez. Intenta de nuevo en unos segundos."),
             )
                 .into_response(),
             Self::DiscoCaido => (

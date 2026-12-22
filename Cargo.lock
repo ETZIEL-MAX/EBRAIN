@@ -146,6 +146,8 @@ dependencies = [
  "encoding_rs",
  "futures-util",
  "getrandom",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "sha2",

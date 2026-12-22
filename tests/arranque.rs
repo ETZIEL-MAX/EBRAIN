@@ -44,6 +44,25 @@ async fn el_servidor_crea_su_carpeta_o_dice_cual_no_puede_usar() {
 }
 
 #[tokio::test]
+async fn el_servidor_no_arranca_con_una_zona_horaria_que_no_existe() {
+    let b = base_de_prueba().await;
+    let mut config = b.config.clone();
+
+    for zona in ["UTC", "america/mexico_city"] {
+        config.zona_horaria = zona.to_owned();
+        Contexto::conectar(&config).await.unwrap();
+    }
+
+    config.zona_horaria = "Mexico/Centro".to_owned();
+    let error = Contexto::conectar(&config).await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "la variable CEREBRO_ZONA_HORARIA tiene un valor no válido: «Mexico/Centro». \
+         Usa uno como America/Mexico_City"
+    );
+}
+
+#[tokio::test]
 async fn preparar_dos_veces_no_falla() {
     let b = base_de_prueba().await;
     sqlx::query("INSERT INTO areas (id, nombre) VALUES ($1, 'ventas')")

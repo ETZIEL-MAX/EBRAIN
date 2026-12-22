@@ -641,3 +641,60 @@ async fn un_argumento_que_no_es_unicode_da_un_error_claro() {
         "Error: el argumento 3 tiene caracteres que no son texto Unicode válido"
     );
 }
+
+/// Lo que pasó con el token después de empezar la petición también cuenta.
+#[tokio::test]
+async fn cada_transaccion_vuelve_a_comprobar_el_token() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let nuevo = administracion(&b)
+        .await
+        .crear_token(e.ana_ventas, 1, true)
+        .await
+        .unwrap();
+    let sesion = sesion::validar(&b.bases, &nuevo.texto).await.unwrap();
+    let probar = async |sesion: &Sesion| {
+        (
+            b.bases.leer_sesion(sesion).await.map(drop),
+            b.bases.escribir_sesion(sesion).await.map(drop),
+        )
+    };
+    let cambiar = async |cambio: &'static str| {
+        sqlx::query(cambio).execute(&b.propietario).await.unwrap();
+    };
+    assert!(matches!(probar(&sesion).await, (Ok(()), Ok(()))));
+
+    let de_otro = Sesion {
+        sujeto: e.dueno,
+        ..sesion.clone()
+    };
+    let inventado = Sesion {
+        token: Uuid::new_v4(),
+        ..sesion.clone()
+    };
+    for ajena in [de_otro, inventado] {
+        assert!(matches!(
+            probar(&ajena).await,
+            (Err(ErrorSesion::Invalido), Err(ErrorSesion::Invalido))
+        ));
+    }
+
+    cambiar("UPDATE tokens SET puede_subir = false").await;
+    assert!(matches!(
+        probar(&sesion).await,
+        (Ok(()), Err(ErrorSesion::SinPermiso))
+    ));
+    for cambio in [
+        "UPDATE tokens SET puede_subir = true, revocado = true",
+        "UPDATE tokens SET revocado = false, vence = now()",
+    ] {
+        cambiar(cambio).await;
+        assert!(
+            matches!(
+                probar(&sesion).await,
+                (Err(ErrorSesion::Invalido), Err(ErrorSesion::Invalido))
+            ),
+            "{cambio}"
+        );
+    }
+}

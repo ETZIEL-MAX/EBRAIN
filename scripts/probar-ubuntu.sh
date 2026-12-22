@@ -56,7 +56,8 @@ docker run --rm --init --cpus 4 --network "$red" \
         export PATH="$CARGO_HOME/bin:$PATH"
         if ! command -v cargo >/dev/null; then
             curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
-            sh /tmp/rustup.sh -y --quiet --profile minimal --no-modify-path
+            sh /tmp/rustup.sh -y --quiet --no-modify-path --default-toolchain none
         fi
+        # Instala, si falta, la versión de rust-toolchain.toml.
         exec cargo test --locked "$@"
     ' cargo-test "$@"

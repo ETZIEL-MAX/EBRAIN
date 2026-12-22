@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::config::{Config, Usuario};
 use crate::db;
+use crate::nombres;
 use crate::sesion::huella;
 
 const DIAS_MAXIMOS: u32 = 3650;
@@ -219,37 +220,11 @@ impl Administracion {
     }
 }
 
-/// Un nombre como «--local» casi siempre es una opción mal colocada, y dos nombres que
-/// se ven iguales harían dar permisos a quien no es.
 fn limpiar_nombre(nombre: &str) -> anyhow::Result<&str> {
-    let nombre = nombre.trim();
-    ensure!(
-        !nombre.is_empty()
-            && !nombre.starts_with('-')
-            && !nombre.contains(|c: char| c.is_control() || es_invisible(c)),
-        "el nombre no puede estar vacío, empezar con «-» ni tener caracteres invisibles"
-    );
-    Ok(nombre)
-}
-
-/// Lo que no se ve o cambia el orden en que se lee lo demás. Son los caracteres que
-/// Unicode llama «default ignorable», más los separadores de línea y las notas al margen.
-fn es_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}'
-        | '\u{2800}'
-        | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}'
-        | '\u{ffa0}'
-        | '\u{fff0}'..='\u{fffb}'
-        | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e0fff}')
+    nombres::limpiar(nombre)
+        // Un nombre como «--local» casi siempre es una opción mal colocada.
+        .filter(|nombre| !nombre.starts_with('-'))
+        .context("el nombre no puede estar vacío, empezar con «-» ni tener caracteres invisibles")
 }
 
 /// Traduce las restricciones de la base que puede romper quien administra.
