@@ -124,8 +124,8 @@ Para el bloque 2 ya queda decidido: los embeddings van en tabla aparte `(fragmen
 
 | Usuario | Puede |
 |---|---|
-| `cerebro_lector` | `SELECT` en `documentos`, `versiones`, `fragmentos`, `nodos`, `menciones`, `conexiones`, `pruebas`. No ve `nodo_identificadores` |
-| `cerebro_app` | Lo mismo, más `INSERT` en `documentos`, `versiones`, `fragmentos`, `menciones`, `pruebas`. Sin `UPDATE` ni `DELETE` |
+| `cerebro_lector` | `SELECT` en `documentos`, `versiones`, `fragmentos`, `nodos(id, tipo)`, `menciones`, `conexiones`, `pruebas`. No ve `nodo_identificadores` |
+| `cerebro_app` | Lo mismo, más `INSERT` en `documentos`, `versiones`, `fragmentos`. Sin `UPDATE` ni `DELETE` |
 | `cerebro_gestor` | `SELECT`, `INSERT`, `UPDATE` y `DELETE` solo en `areas`, `sujetos`, `sujeto_areas`, `tokens` |
 | `cerebro_auditor` | Solo `INSERT` en `auditoria` |
 
@@ -134,7 +134,7 @@ Para el bloque 2 ya queda decidido: los embeddings van en tabla aparte `(fragmen
 - `docs_visibles()` parte de `sujeto_areas → documento_areas` para los `listo`, y une los `por_revisar` propios. Si el sujeto es externo, excluye todo documento con alguna área `solo_ia_local`. Nunca incluye `papelera`.
 - Política de lectura en tablas con documento: `(SELECT soy_dueno()) OR documento_id IN (SELECT docs_visibles())`. El dueño ve todo estado.
 - `conexiones`: existe una prueba visible. `nodos`: existe una mención visible. `nodo_identificadores` no se concede a nadie: solo la usan funciones del propietario.
-- Altas de `cerebro_app`: en `documentos`, `subido_por = sujeto_actual() AND estado = 'por_revisar'`; en las demás, el documento es propio y está `por_revisar`.
+- Altas de `cerebro_app`: en `documentos`, `subido_por = sujeto_actual() AND estado = 'por_revisar'`; en `versiones` y `fragmentos`, el documento es propio y está `por_revisar`, comprobado además por un disparador que bloquea la fila del documento.
 - RLS con `ENABLE`, no `FORCE`, en todas las tablas; así las funciones del propietario no caen en recursión.
 
 **Toda función** pertenece a `cerebro_propietario`; las `SECURITY DEFINER` fijan `search_path = public, pg_temp`. Se revoca `EXECUTE` a `PUBLIC` y se concede solo al usuario que la necesita.
@@ -262,7 +262,7 @@ assert!(vecinos(&c, &dueno, juan, None).await?.iter().any(|v| v.conexion == "gan
 
   Además: `mismo_rfc_es_un_solo_nodo`; `cliente_y_proveedor_con_mismo_rfc_son_un_nodo`; `nombre_no_viene_de_otra_area` (nóminas lo escribe distinto y Ana ve su propia grafía); `solo_muestra_pruebas_visibles`; `papelera_oculta_sus_conexiones`; `nodo_creado_por_otra_area_no_provoca_error_al_subir`.
 - [ ] **Step 2: Ver fallar.** Run: `cargo test --test grafo`. Expected: FAIL, no existe `grafo`.
-- [ ] **Step 3: Implementar.** `obtener_o_crear_nodo` y `obtener_o_crear_conexion` son `SECURITY DEFINER`, se conceden solo a `cerebro_app` y devuelven solo el id, que nunca se muestra en la respuesta de subida.
+- [ ] **Step 3: Implementar.** Una sola función SQL `guardar_extraccion(fragmento uuid, extraccion jsonb)`, `SECURITY DEFINER` y concedida solo a `cerebro_app`, crea o reutiliza nodos y conexiones y guarda menciones y pruebas. Recibe identificadores, nunca UUID de nodos; comprueba con bloqueo que el documento del fragmento sea propio y esté `por_revisar`; no devuelve nada. `cerebro_app` no inserta directo en ninguna tabla del grafo.
 - [ ] **Step 4: Verificar.** Run: `cargo test --test grafo --test permisos --test busqueda`. Expected: todas pasan.
 - [ ] **Step 5: Commit** `Cambio pedido por el usuario: grafo con pruebas y permisos`
 
