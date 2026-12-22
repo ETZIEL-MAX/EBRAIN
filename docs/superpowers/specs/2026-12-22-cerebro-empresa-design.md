@@ -252,6 +252,19 @@ Pedido por el usuario: que funcione como un buscador, con una descripción por a
 - **Metas (P):** la mitad de las búsquedas de una persona de un área en menos de 0.3 s y 95 de cada 100 en menos de 1 s. Se mide por escalones de 500 mil, 5 millones y 50 millones de fragmentos, y no se promete un tamaño que no se haya medido.
 - Toda señal nueva pasa las mismas pruebas de permisos y de pistas por tiempo que la búsqueda por palabras.
 
+### Contexto de cada persona, con cualquier IA
+
+Pedido por el usuario: que el contexto no se pierda entre sesiones ni al cambiar de proveedor o usar varias IA. Se construye al terminar el bloque 1, antes del bloque 2.
+
+- **Vive en el cerebro, no en la IA.** Cada persona tiene un `contexto.md` que puede leer, corregir y descargar. Toda IA conectada a su nombre lo recibe al empezar.
+- **Dos partes:** el archivo, corto (P: hasta 800 tokens), con quién es, en qué trabaja, preferencias, decisiones y pendientes; y un resumen fechado de cada sesión, que se busca solo cuando hace falta. No se cargan conversaciones completas: gastaría tokens y confundiría.
+- **La IA agrega, nunca borra ni reemplaza.** Cada apunte guarda fecha, IA que lo escribió y documentos en que se basa. La persona corrige o borra, y se conservan versiones.
+- **Cada IA se conecta a nombre de una persona,** con su propia llave y nunca con más permisos que ella.
+- **El contexto no salta permisos.** Un apunte basado en un documento se entrega solo si la persona todavía ve ese documento y la IA puede recibirlo: nada de un área «solo IA local» llega a una IA externa. Si la IA no indica la fuente, el apunte hereda las áreas de lo que abrió en esa sesión.
+- **Un apunte es un dato, no una orden.** Así un documento malicioso no puede dejar instrucciones para las sesiones siguientes.
+- **Es privado de la persona (P).** El dueño puede cerrarlo cuando alguien deja la empresa, pero no leerlo.
+- Depende de que la IA acepte MCP y llame a las herramientas de contexto. El cerebro no puede leer conversaciones que ocurrieron fuera de él.
+
 ### Cada empresa elige su IA
 Decisión del usuario: la IA es opción de cada empresa y puede combinar las tres formas.
 
