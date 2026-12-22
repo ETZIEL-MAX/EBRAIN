@@ -1,0 +1,158 @@
+//! Configuración tomada de variables de entorno.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::str::FromStr;
+
+use anyhow::anyhow;
+use sqlx::postgres::PgConnectOptions;
+
+/// Usuarios de PostgreSQL con los que se puede entrar.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Usuario {
+    Admin,
+    Lector,
+    App,
+    Auditor,
+    Gestor,
+}
+
+impl Usuario {
+    const TODOS: [Self; 5] = [
+        Self::Admin,
+        Self::Lector,
+        Self::App,
+        Self::Auditor,
+        Self::Gestor,
+    ];
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Self::Admin => "postgres",
+            Self::Lector => "cerebro_lector",
+            Self::App => "cerebro_app",
+            Self::Auditor => "cerebro_auditor",
+            Self::Gestor => "cerebro_gestor",
+        }
+    }
+
+    fn variable(self) -> &'static str {
+        match self {
+            Self::Admin => "CEREBRO_CLAVE_ADMIN",
+            Self::Lector => "CEREBRO_CLAVE_LECTOR",
+            Self::App => "CEREBRO_CLAVE_APP",
+            Self::Auditor => "CEREBRO_CLAVE_AUDITOR",
+            Self::Gestor => "CEREBRO_CLAVE_GESTOR",
+        }
+    }
+}
+
+/// No implementa `Debug` para que las claves no acaben en un registro.
+#[derive(Clone)]
+pub struct Config {
+    pub servidor: String,
+    pub puerto: u16,
+    pub base: String,
+    pub escucha: SocketAddr,
+    pub conexiones_por_reserva: u32,
+    claves: HashMap<Usuario, String>,
+}
+
+impl Config {
+    pub fn desde_entorno() -> anyhow::Result<Self> {
+        Self::desde_variables(|nombre| std::env::var(nombre).ok())
+    }
+
+    /// Las claves son opcionales aquí porque cada comando necesita solo algunas:
+    /// si falta una, el error aparece al usarla. Una variable vacía cuenta como ausente.
+    pub fn desde_variables(leer: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let leer = |nombre: &str| leer(nombre).filter(|valor| !valor.is_empty());
+        let texto = |nombre, defecto: &str| leer(nombre).unwrap_or_else(|| defecto.to_owned());
+
+        Ok(Self {
+            servidor: texto("CEREBRO_DB_SERVIDOR", "127.0.0.1"),
+            puerto: interpretar("CEREBRO_DB_PUERTO", &texto("CEREBRO_DB_PUERTO", "5433"))?,
+            base: texto("CEREBRO_DB_NOMBRE", "cerebro"),
+            escucha: interpretar(
+                "CEREBRO_ESCUCHA",
+                &texto("CEREBRO_ESCUCHA", "127.0.0.1:8090"),
+            )?,
+            conexiones_por_reserva: 5,
+            claves: Usuario::TODOS
+                .into_iter()
+                .filter_map(|usuario| Some((usuario, leer(usuario.variable())?)))
+                .collect(),
+        })
+    }
+
+    pub fn clave(&self, usuario: Usuario) -> anyhow::Result<&str> {
+        self.claves
+            .get(&usuario)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("falta la variable {}", usuario.variable()))
+    }
+
+    /// Datos para entrar a la base del cerebro con ese usuario.
+    pub fn conexion(&self, usuario: Usuario) -> anyhow::Result<PgConnectOptions> {
+        Ok(PgConnectOptions::new_without_pgpass()
+            .host(&self.servidor)
+            .port(self.puerto)
+            .username(usuario.nombre())
+            .password(self.clave(usuario)?)
+            .database(&self.base))
+    }
+}
+
+fn interpretar<T: FromStr>(variable: &str, valor: &str) -> anyhow::Result<T> {
+    valor
+        .parse()
+        .map_err(|_| anyhow!("la variable {variable} tiene un valor no válido: «{valor}»"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_con(variables: &[(&str, &str)]) -> anyhow::Result<Config> {
+        Config::desde_variables(|nombre| {
+            variables
+                .iter()
+                .find(|(clave, _)| *clave == nombre)
+                .map(|(_, valor)| (*valor).to_owned())
+        })
+    }
+
+    #[test]
+    fn el_servidor_no_necesita_claves_de_administracion() {
+        let config = config_con(&[
+            ("CEREBRO_CLAVE_LECTOR", "a"),
+            ("CEREBRO_CLAVE_APP", "b"),
+            ("CEREBRO_CLAVE_AUDITOR", "c"),
+        ])
+        .unwrap();
+
+        for usuario in [Usuario::Lector, Usuario::App, Usuario::Auditor] {
+            assert!(config.conexion(usuario).is_ok());
+        }
+        let error = config.conexion(Usuario::Admin).unwrap_err().to_string();
+        assert_eq!(error, "falta la variable CEREBRO_CLAVE_ADMIN");
+    }
+
+    #[test]
+    fn clave_vacia_cuenta_como_faltante() {
+        let config = config_con(&[("CEREBRO_CLAVE_APP", "")]).unwrap();
+
+        let error = config.conexion(Usuario::App).unwrap_err().to_string();
+        assert_eq!(error, "falta la variable CEREBRO_CLAVE_APP");
+    }
+
+    #[test]
+    fn puerto_invalido_dice_que_variable_corregir() {
+        let error = config_con(&[("CEREBRO_DB_PUERTO", "abc")]).err().unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "la variable CEREBRO_DB_PUERTO tiene un valor no válido: «abc»"
+        );
+    }
+}

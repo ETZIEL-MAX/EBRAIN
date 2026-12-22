@@ -1,0 +1,24 @@
+[package]
+name = "cerebro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+serde_json = "1.0.157"
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+dotenvy = "0.15.7"
+futures-util = "0.3.34"
+tower = { version = "0.5.3", features = ["util"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

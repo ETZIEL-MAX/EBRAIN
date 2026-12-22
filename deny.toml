@@ -1,0 +1,6 @@
+# Solo licencias permisivas. Agregar una aquí es una decisión, no un trámite.
+[licenses]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
+
+[licenses.private]
+ignore = true

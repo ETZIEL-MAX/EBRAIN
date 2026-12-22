@@ -1,0 +1,21 @@
+name: cerebro
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_PASSWORD: ${CEREBRO_CLAVE_ADMIN:?falta CEREBRO_CLAVE_ADMIN}
+      POSTGRES_DB: ${CEREBRO_DB_NOMBRE:-cerebro}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      # Por TCP: durante la primera preparación PostgreSQL solo atiende por socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db:
