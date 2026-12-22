@@ -4,9 +4,11 @@
 //! comprueba antes que el token siga vigente y permita hacer cambios.
 
 use std::io;
+use std::iter::once;
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use serde::Serialize;
+use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{PgConnection, Postgres};
@@ -14,6 +16,7 @@ use uuid::Uuid;
 
 use crate::contexto::Contexto;
 use crate::fragmentar::{Fragmento, fragmentar};
+use crate::grafo::{Extraccion, extraer_todo};
 use crate::nombres;
 use crate::originales::Guardado;
 use crate::sesion::{ErrorSesion, Sesion};
@@ -35,7 +38,12 @@ pub struct Subida {
     pub estado: Estado,
     /// Ya podía ver ese contenido, así que no se creó otro documento.
     pub repetido: bool,
+    /// Dice que la nota menciona más de lo que se conecta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aviso: Option<&'static str>,
 }
+
+const NO_CUPO_TODO: &str = "La nota menciona demasiadas cosas: algunas no se conectaron.";
 
 #[derive(Debug)]
 pub enum ErrorSubida {
@@ -107,19 +115,26 @@ pub async fn subir_texto(
 
     let originales = contexto.originales.clone();
     let contenido = bytes.to_vec();
+    let de_la_ficha = titulo.to_owned();
     // Leer, dividir y escribir en disco detendría las demás peticiones.
-    let (guardado, fragmentos) = tokio::task::spawn_blocking(move || {
-        let texto = leer_texto(&contenido).ok_or(ErrorSubida::NoEsTexto)?;
-        if texto.trim().is_empty() {
-            return Err(ErrorSubida::Vacio);
-        }
-        let guardado = originales
-            .guardar(&contenido)
-            .map_err(ErrorSubida::Archivo)?;
-        Ok((guardado, fragmentar(&texto)))
-    })
-    .await
-    .map_err(|error| ErrorSubida::Archivo(error.into()))??;
+    let (guardado, fragmentos, (extracciones, incompleta)) =
+        tokio::task::spawn_blocking(move || {
+            let texto = leer_texto(&contenido).ok_or(ErrorSubida::NoEsTexto)?;
+            if texto.trim().is_empty() {
+                return Err(ErrorSubida::Vacio);
+            }
+            let guardado = originales
+                .guardar(&contenido)
+                .map_err(ErrorSubida::Archivo)?;
+            let fragmentos = fragmentar(&texto);
+            // El título está en el primer fragmento, que se escribe en la base.
+            let textos =
+                once(de_la_ficha.as_str()).chain(fragmentos.iter().map(|f| f.texto.as_str()));
+            let extraido = extraer_todo(textos);
+            Ok((guardado, fragmentos, extraido))
+        })
+        .await
+        .map_err(|error| ErrorSubida::Archivo(error.into()))??;
 
     // Si algo falla de aquí en adelante, el original se queda: puede ser el de otra subida.
     let mut tx = contexto.bases.escribir_sesion(sesion).await?;
@@ -132,13 +147,15 @@ pub async fn subir_texto(
         tamano: bytes.len(),
         zona_horaria: &contexto.zona_horaria,
     };
-    let documento = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
+    let (documento, fragmentos) = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
+    conectar(&mut tx, documento, &fragmentos, &extracciones).await?;
     let estado = publicar(&mut tx, documento, area).await?;
     tx.commit().await?;
     Ok(Subida {
         documento,
         estado,
         repetido: false,
+        aviso: incompleta.then_some(NO_CUPO_TODO),
     })
 }
 
@@ -194,6 +211,7 @@ async fn repetida(
             Estado::PorRevisar
         },
         repetido: true,
+        aviso: None,
     }))
 }
 
@@ -204,14 +222,15 @@ struct Nota<'a> {
     zona_horaria: &'a str,
 }
 
-/// Agrega el documento «por revisar», con su versión y sus fragmentos.
+/// Agrega el documento «por revisar», con su versión y sus fragmentos. Devuelve también los
+/// identificadores de los fragmentos, en orden.
 async fn agregar(
     tx: &mut PgConnection,
     sujeto: Uuid,
     nota: Nota<'_>,
     fragmentos: Vec<Fragmento>,
-) -> sqlx::Result<Uuid> {
-    let [documento, version] = [(); 2].map(|()| Uuid::new_v4());
+) -> sqlx::Result<(Uuid, Vec<Uuid>)> {
+    let [documento, version, ficha] = [(); 3].map(|()| Uuid::new_v4());
     sqlx::query(
         "INSERT INTO documentos (id, titulo, clase, subido_por) VALUES ($1, $2, 'archivo', $3)",
     )
@@ -240,7 +259,7 @@ async fn agregar(
                 format(E'%s\\nNota de texto, subida el %s por %s',
                        $4, to_char(now() AT TIME ZONE $5, 'YYYY-MM-DD'), mi_nombre())",
     )
-    .bind(Uuid::new_v4())
+    .bind(ficha)
     .bind(version)
     .bind(documento)
     .bind(nota.titulo)
@@ -262,13 +281,38 @@ async fn agregar(
     )
     .bind(version)
     .bind(documento)
-    .bind(ids)
+    .bind(&ids)
     .bind(ordenes)
     .bind(ubicaciones)
     .bind(textos)
     .execute(&mut *tx)
     .await?;
-    Ok(documento)
+    Ok((documento, once(ficha).chain(ids).collect()))
+}
+
+/// Pasa al grafo lo que se sacó de cada fragmento. Va al final porque otra subida con los mismos
+/// nodos espera desde aquí hasta que esta termine.
+async fn conectar(
+    tx: &mut PgConnection,
+    documento: Uuid,
+    fragmentos: &[Uuid],
+    extracciones: &[Extraccion],
+) -> sqlx::Result<()> {
+    let con_algo: Vec<Value> = fragmentos
+        .iter()
+        .zip(extracciones)
+        .filter(|(_, extraccion)| !extraccion.nodos.is_empty())
+        .map(|(fragmento, extraccion)| extraccion.para_guardar(*fragmento))
+        .collect();
+    if con_algo.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT guardar_extraccion($1, $2::jsonb)")
+        .bind(documento)
+        .bind(Value::Array(con_algo).to_string())
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// Confirma lo recién subido si la base dice en qué área puede publicarlo esta persona.

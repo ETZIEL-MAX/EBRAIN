@@ -17,11 +17,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::busqueda::{self, ErrorBusqueda, Ficha, FragmentoAbierto};
+use crate::busqueda::{self, ErrorBusqueda, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
+use crate::grafo::{self, ErrorGrafo, FichaNodo, Vecinos};
 use crate::paso::a_paso;
 use crate::sesion::{self, ErrorSesion, Sesion};
 use crate::turnos::Turno;
@@ -34,6 +35,8 @@ pub fn rutas(contexto: Contexto) -> Router {
     let lecturas = Router::new()
         .route("/api/buscar", get(buscar))
         .route("/api/fragmentos/{id}", get(abrir_fragmento))
+        .route("/api/nodos/{id}", get(ver_ficha))
+        .route("/api/nodos/{id}/vecinos", get(vecinos))
         .route_layer(middleware::from_fn_with_state(contexto.clone(), en_pasos));
     Router::new()
         .merge(lecturas)
@@ -99,14 +102,18 @@ async fn subir(
             StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::DemasiadoGrande,
             _ => ErrorApi::MalEscrita,
         })?;
+    let paso = contexto.paso;
     // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y el turno
     // no queda libre antes de tiempo.
     let subida = tokio::spawn(async move {
         let _turno = turno;
         documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await
-    })
-    .await
-    .map_err(|error| ErrorSubida::Archivo(error.into()))??;
+    });
+    // Usar un nodo que ya existe y crearlo pueden tardar distinto. El paso se cuenta desde que
+    // llegó el archivo: si contara el envío, quien sube elegiría dónde cae el borde.
+    let subida = a_paso(paso, subida)
+        .await
+        .map_err(|error| ErrorSubida::Archivo(error.into()))??;
     let codigo = if subida.repetido {
         StatusCode::OK
     } else {
@@ -199,7 +206,7 @@ async fn buscar(
     State(contexto): State<Contexto>,
     sesion: EnTurno,
     pregunta: Result<Query<Pregunta>, QueryRejection>,
-) -> Result<Json<Vec<Ficha>>, ErrorApi> {
+) -> Result<Json<Resultado>, ErrorApi> {
     let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
     Ok(Json(busqueda::buscar(&contexto, &sesion, &q).await?))
 }
@@ -214,6 +221,40 @@ async fn abrir_fragmento(
     tokio::spawn(async move { busqueda::abrir_fragmento(&contexto, &sesion, id).await })
         .await
         .map_err(|error| ErrorBusqueda::Base(sqlx::Error::Io(error.into())))??
+        .map(Json)
+        .ok_or(ErrorApi::NoEncontrado)
+}
+
+async fn ver_ficha(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<Json<FichaNodo>, ErrorApi> {
+    let id = identificador(id)?;
+    // En su propia tarea, como al abrir un fragmento.
+    tokio::spawn(async move { grafo::ver_ficha(&contexto, &sesion, id).await })
+        .await
+        .map_err(|error| ErrorGrafo::Base(sqlx::Error::Io(error.into())))??
+        .map(Json)
+        .ok_or(ErrorApi::NoEncontrado)
+}
+
+#[derive(Deserialize)]
+struct Filtro {
+    tipo: Option<String>,
+}
+
+async fn vecinos(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+    filtro: Result<Query<Filtro>, QueryRejection>,
+) -> Result<Json<Vecinos>, ErrorApi> {
+    let id = identificador(id)?;
+    let Query(Filtro { tipo }) = filtro.map_err(|_| ErrorApi::MalEscrita)?;
+    tokio::spawn(async move { grafo::vecinos(&contexto, &sesion, id, tipo.as_deref()).await })
+        .await
+        .map_err(|error| ErrorGrafo::Base(sqlx::Error::Io(error.into())))??
         .map(Json)
         .ok_or(ErrorApi::NoEncontrado)
 }

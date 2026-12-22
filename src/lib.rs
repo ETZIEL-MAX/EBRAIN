@@ -7,6 +7,7 @@ pub mod db;
 pub mod documentos;
 pub mod error;
 pub mod fragmentar;
+pub mod grafo;
 pub mod nombres;
 pub mod originales;
 pub mod paso;

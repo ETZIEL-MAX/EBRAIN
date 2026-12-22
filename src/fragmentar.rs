@@ -1,6 +1,10 @@
 //! Divide un texto en fragmentos que una IA pueda abrir gastando pocos tokens.
 
+use std::ops::Range;
+
 use serde_json::{Value, json};
+
+use crate::grafo::{ENLACE_CON_CORCHETES, enlaces};
 
 /// Al abrir un fragmento, la respuesta tiene hasta 800 tokens, de 3 caracteres. Lo que sobra es
 /// para el título, los demás datos y lo que JSON escribe con dos caracteres.
@@ -48,43 +52,55 @@ fn corte(texto: &str) -> usize {
         return texto.len();
     };
     let ventana = &texto[..limite];
+    // Un enlace partido ya no conecta nada.
+    let fin = texto[limite..]
+        .char_indices()
+        .nth(ENLACE_CON_CORCHETES)
+        .map_or(texto.len(), |(i, _)| limite + i);
+    let enlaces: Vec<Range<usize>> = enlaces(&texto[..fin]).collect();
+    let partido = |i: usize| enlaces.iter().find(|e| e.start < i && i < e.end);
     // Antes de aquí, el fragmento quedaría en blanco.
     let inicio = inicio(ventana);
-    fin_de_parrafo(ventana, inicio)
-        .or_else(|| fin_de_oracion(ventana, inicio))
-        .or_else(|| fin_de_palabra(ventana, inicio))
-        .unwrap_or_else(|| sin_separar_acentos(texto, limite))
+    let sirve = |i: &usize| *i > inicio && partido(*i).is_none();
+
+    fines_de_parrafo(ventana)
+        .filter(sirve)
+        .last()
+        .or_else(|| fines_de_oracion(ventana).filter(sirve).last())
+        .or_else(|| fines_de_palabra(ventana).find(sirve))
+        .unwrap_or_else(|| match partido(limite) {
+            Some(enlace) if enlace.start > inicio => enlace.start,
+            _ => sin_separar_acentos(texto, limite),
+        })
 }
 
-/// Después del último renglón en blanco.
-fn fin_de_parrafo(ventana: &str, inicio: usize) -> Option<usize> {
+/// Después de cada renglón en blanco.
+fn fines_de_parrafo(ventana: &str) -> impl Iterator<Item = usize> {
     let mut fin = 0;
-    ventana
-        .split_inclusive('\n')
-        .filter_map(|renglon| {
-            fin += renglon.len();
-            let en_blanco = renglon.ends_with('\n') && renglon.trim().is_empty();
-            (en_blanco && fin > inicio).then_some(fin)
-        })
-        .last()
+    ventana.split_inclusive('\n').filter_map(move |renglon| {
+        fin += renglon.len();
+        let en_blanco = renglon.ends_with('\n') && renglon.trim().is_empty();
+        en_blanco.then_some(fin)
+    })
 }
 
 /// Un salto de renglón también cuenta: así no se parten las listas.
-fn fin_de_oracion(ventana: &str, inicio: usize) -> Option<usize> {
+fn fines_de_oracion(ventana: &str) -> impl Iterator<Item = usize> {
     let mut anterior = ' ';
-    ventana
-        .char_indices()
-        .filter_map(|(i, c)| {
-            let tras_punto = matches!(anterior, '.' | '!' | '?' | '…') && c.is_whitespace();
-            anterior = c;
-            (i > inicio && (c == '\n' || tras_punto)).then_some(i + c.len_utf8())
-        })
-        .last()
+    ventana.char_indices().filter_map(move |(i, c)| {
+        let tras_punto = matches!(anterior, '.' | '!' | '?' | '…') && c.is_whitespace();
+        anterior = c;
+        (c == '\n' || tras_punto).then_some(i + c.len_utf8())
+    })
 }
 
-fn fin_de_palabra(ventana: &str, inicio: usize) -> Option<usize> {
-    let (i, espacio) = ventana.char_indices().rfind(|(_, c)| c.is_whitespace())?;
-    (i > inicio).then_some(i + espacio.len_utf8())
+/// Del último al primero.
+fn fines_de_palabra(ventana: &str) -> impl Iterator<Item = usize> {
+    let espacios = ventana
+        .char_indices()
+        .rev()
+        .filter(|(_, c)| c.is_whitespace());
+    espacios.map(|(i, espacio)| i + espacio.len_utf8())
 }
 
 /// Un acento puede venir como carácter aparte de su letra.
@@ -170,6 +186,31 @@ mod tests {
         // Un texto extraño tampoco lo detiene.
         textos(&"\u{301}".repeat(5000));
         textos(&"\n".repeat(5000));
+    }
+
+    #[test]
+    fn no_parte_un_enlace() {
+        let enlace = "[[proveedor:Aceros S. A. de C. V.|vende. a|producto:Tubo de 1. Largo]]";
+        // Con el límite en cada lugar del enlace, y con cada forma de cortar.
+        for (letra, antes) in [
+            ("a", " "),
+            ("a", ""),
+            ("a a", " "),
+            ("a. a", ""),
+            ("ñ", ". "),
+        ] {
+            for sobra in 0..=enlace.len() + 2 {
+                let mut relleno = letra.repeat(CARACTERES_MAXIMOS / letra.chars().count() + 1);
+                relleno = relleno.chars().take(CARACTERES_MAXIMOS - sobra).collect();
+                let texto = format!("{relleno}{antes}{enlace} y sigue {}", "b ".repeat(1500));
+                let enteros = textos(&texto).iter().filter(|p| p.contains(enlace)).count();
+                assert_eq!(enteros, 1, "{letra:?} {antes:?} {sobra}");
+            }
+        }
+        // Uno más largo de lo normal no es un enlace.
+        textos(&format!("[[dato:{}]]", "a ".repeat(3000)));
+        textos(&"[[".repeat(3000));
+        textos(&"[[dato:a. b]]".repeat(500));
     }
 
     #[test]

@@ -7,34 +7,54 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::contexto::Contexto;
 use crate::sesion::{ErrorSesion, Sesion};
 
 const FICHAS_MAXIMAS: i32 = 10;
+const NODOS_MAXIMOS: i32 = 5;
 const CONSULTA_MAXIMA: usize = 500;
 const TOKENS_POR_BUSQUEDA: usize = 1500;
 const TOKENS_POR_FRAGMENTO: usize = 800;
 const CARACTERES_POR_TOKEN: usize = 3;
 
-/// Lo que se muestra del texto y del título, en caracteres. Si las fichas no caben en el
-/// límite se prueba la medida siguiente.
-const MEDIDAS: [(usize, usize); 7] = [
+/// Lo que se muestra del texto y del título, en caracteres. Si no cabe todo en el límite se
+/// prueba la medida siguiente.
+const MEDIDAS: [(usize, usize); 8] = [
     (240, 200),
     (200, 200),
     (160, 200),
     (120, 200),
     (120, 120),
     (80, 80),
-    // Aquí caben siempre 10, aunque JSON escriba cada carácter con dos.
     (60, 60),
+    // Aquí caben siempre 10 fichas y 5 nodos, aunque JSON escriba cada carácter con dos.
+    (40, 40),
 ];
+/// Del nombre de cada nodo. En la última medida va como el título.
+const NOMBRE_MAXIMO: usize = 80;
 
 /// Encierran lo encontrado. Son caracteres sin significado propio; si el texto los trae, se
 /// cambian por espacios.
 const ABRE: char = '\u{e000}';
 const CIERRA: char = '\u{e001}';
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Resultado {
+    pub fichas: Vec<Ficha>,
+    /// Los más mencionados en los fragmentos de esas fichas, una sola vez.
+    pub nodos: Vec<NodoBreve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct NodoBreve {
+    pub id: Uuid,
+    /// Como se escribió en el más reciente de esos fragmentos.
+    pub nombre: String,
+    pub tipo: String,
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Ficha {
@@ -95,7 +115,7 @@ impl From<sqlx::Error> for ErrorBusqueda {
     }
 }
 
-fn tiene_codigo(error: &sqlx::Error, codigo: &str) -> bool {
+pub(crate) fn tiene_codigo(error: &sqlx::Error, codigo: &str) -> bool {
     error
         .as_database_error()
         .and_then(|error| error.code())
@@ -107,8 +127,8 @@ pub fn tokens_aprox(texto: &str) -> usize {
     texto.chars().count().div_ceil(CARACTERES_POR_TOKEN)
 }
 
-/// Hasta 10 fichas de lo publicado que esa sesión puede ver, de la más a la menos relevante.
-/// La lista completa, ya como JSON, no pasa de 1,500 tokens.
+/// Hasta 10 fichas de lo publicado que esa sesión puede ver, de la más a la menos relevante, y
+/// los nodos que más mencionan. Todo, ya como JSON, no pasa de 1,500 tokens.
 ///
 /// Varias palabras deben estar todas; entre comillas, juntas. «OR» separa alternativas y «-»
 /// antes de una palabra la excluye.
@@ -116,12 +136,12 @@ pub async fn buscar(
     contexto: &Contexto,
     sesion: &Sesion,
     consulta: &str,
-) -> Result<Vec<Ficha>, ErrorBusqueda> {
+) -> Result<Resultado, ErrorBusqueda> {
     let consulta = interpretar(consulta)?;
     if consulta.is_empty() {
         // Un token revocado se rechaza aunque no haya nada que buscar.
         contexto.bases.leer_sesion(sesion).await?;
-        return Ok(Vec::new());
+        return Ok(Resultado::default());
     }
     let turno = contexto
         .busquedas
@@ -131,24 +151,24 @@ pub async fn buscar(
     // En su propia tarea: si quien busca se desconecta, la base sigue ocupada y el turno no
     // debe quedar libre antes de tiempo.
     let (contexto, sesion) = (contexto.clone(), sesion.clone());
-    let filas = tokio::spawn(async move {
+    let (filas, nodos) = tokio::spawn(async move {
         let _turno = turno;
         encontrar(&contexto, &sesion, &consulta).await
     })
     .await
     .map_err(|error| sqlx::Error::Io(error.into()))??;
-    Ok(fichas(&filas))
+    Ok(ajustar_resultado(&filas, &nodos))
 }
 
 async fn encontrar(
     contexto: &Contexto,
     sesion: &Sesion,
     consulta: &str,
-) -> Result<Vec<Fila>, ErrorBusqueda> {
+) -> Result<(Vec<Fila>, Vec<NodoBreve>), ErrorBusqueda> {
     let mut tx = contexto.bases.leer_sesion(sesion).await?;
     // Cada forma de leer el texto encuentra palabras que la otra no: «facturación» y
     // «facturaciones» coinciden solo con acentos; «antigüedad» y «antiguedad», solo sin ellos.
-    let filas = sqlx::query_as(
+    let filas: sqlx::Result<Vec<Fila>> = sqlx::query_as(
         "SELECT f.id AS fragmento, d.id AS documento, d.titulo, f.ubicacion::text AS ubicacion,
                 to_char(d.creado AT TIME ZONE $3, 'YYYY-MM-DD') AS fecha,
                 ts_headline('spanish', t.texto, q.marcas, $4) AS con_acentos,
@@ -169,13 +189,35 @@ async fn encontrar(
     .bind(format!("{ABRE}{CIERRA}"))
     .fetch_all(&mut *tx)
     .await;
+    let filas = match filas {
+        // `program_limit_exceeded`: nada coincide con algo tan enredado.
+        Err(error) if tiene_codigo(&error, "54000") => Vec::new(),
+        filas => filas?,
+    };
+    let nodos = if filas.is_empty() {
+        Vec::new()
+    } else {
+        nodos_de(&mut tx, &filas).await?
+    };
     // Devuelve la conexión antes que el turno.
     tx.rollback().await?;
-    match filas {
-        // `program_limit_exceeded`: nada coincide con algo tan enredado.
-        Err(error) if tiene_codigo(&error, "54000") => Ok(Vec::new()),
-        filas => Ok(filas?),
-    }
+    Ok((filas, nodos))
+}
+
+/// Los nodos que están en más de esos fragmentos; a igual número, los de la primera ficha.
+async fn nodos_de(tx: &mut PgConnection, filas: &[Fila]) -> sqlx::Result<Vec<NodoBreve>> {
+    let fragmentos: Vec<Uuid> = filas.iter().map(|fila| fila.fragmento).collect();
+    sqlx::query_as(
+        "SELECT n.nodo AS id, m.nombre_visto AS nombre, n.tipo
+         FROM nodos_de_fragmentos($1, $2) n
+         JOIN menciones m ON m.documento_id = n.documento AND m.nodo_id = n.nodo
+                         AND m.fragmento_id = n.fragmento AND m.nombre_visto = n.nombre
+         ORDER BY n.lugar",
+    )
+    .bind(fragmentos)
+    .bind(NODOS_MAXIMOS)
+    .fetch_all(tx)
+    .await
 }
 
 /// Lo que se escribió, como lo espera `interpretar_consulta`. Sin nada que buscar queda vacío.
@@ -279,34 +321,48 @@ struct Fila {
     sin_acentos: String,
 }
 
-fn fichas(filas: &[Fila]) -> Vec<Ficha> {
+fn ajustar_resultado(filas: &[Fila], nodos: &[NodoBreve]) -> Resultado {
     let textos: Vec<Marcado> = filas
         .iter()
         .map(|fila| Marcado::leer(&fila.con_acentos, &fila.sin_acentos))
         .collect();
-    let con_medida = |(extracto, titulo)| -> Vec<Ficha> {
-        filas
+    let con_medida = |(extracto, titulo): (usize, usize)| Resultado {
+        fichas: filas
             .iter()
             .zip(&textos)
             .map(|(fila, texto)| Ficha {
                 fragmento: fila.fragmento,
                 documento: fila.documento,
-                titulo: Marcado::sin_marcas(&fila.titulo).extracto(titulo),
+                titulo: recortar(&fila.titulo, titulo),
                 ubicacion: ubicacion_legible(&fila.ubicacion),
                 extracto: texto.extracto(extracto),
                 fecha: fila.fecha.clone(),
             })
-            .collect()
+            .collect(),
+        nodos: nodos
+            .iter()
+            .map(|nodo| NodoBreve {
+                nombre: recortar(&nodo.nombre, titulo.min(NOMBRE_MAXIMO)),
+                ..nodo.clone()
+            })
+            .collect(),
     };
-    let cabe = |fichas: &Vec<Ficha>| tokens_aprox(&como_json(fichas)) <= TOKENS_POR_BUSQUEDA;
-    if let Some(fichas) = MEDIDAS.into_iter().map(con_medida).find(cabe) {
-        return fichas;
+    let cabe = |resultado: &Resultado| tokens_aprox(&como_json(resultado)) <= TOKENS_POR_BUSQUEDA;
+    if let Some(resultado) = MEDIDAS.into_iter().map(con_medida).find(cabe) {
+        return resultado;
     }
-    let mut fichas = con_medida(MEDIDAS[MEDIDAS.len() - 1]);
-    while !cabe(&fichas) {
-        fichas.pop();
+    let mut resultado = con_medida(MEDIDAS[MEDIDAS.len() - 1]);
+    // Sin todas las fichas, los nodos ya no serían los suyos.
+    resultado.nodos.clear();
+    while !cabe(&resultado) {
+        resultado.fichas.pop();
     }
-    fichas
+    resultado
+}
+
+/// En un solo renglón y con «…» si se cortó.
+pub(crate) fn recortar(texto: &str, maximo: usize) -> String {
+    Marcado::sin_marcas(texto).extracto(maximo)
 }
 
 /// Corta el texto solo si la respuesta completa pasa del límite, y lo avisa.
@@ -332,7 +388,7 @@ fn ajustar_fragmento(mut abierto: FragmentoAbierto) -> FragmentoAbierto {
     abierto
 }
 
-fn como_json(valor: &impl Serialize) -> String {
+pub(crate) fn como_json(valor: &impl Serialize) -> String {
     serde_json::to_string(valor).expect("son textos e identificadores")
 }
 

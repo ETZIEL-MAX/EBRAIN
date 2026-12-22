@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::busqueda::ErrorBusqueda;
 use crate::documentos::{ErrorAccion, ErrorSubida};
+use crate::grafo::ErrorGrafo;
 use crate::sesion::ErrorSesion;
 
 #[derive(Debug)]
@@ -35,6 +36,8 @@ pub enum ErrorApi {
     MuchasBusquedas,
     /// La base no terminó de buscar a tiempo.
     BusquedaLenta,
+    /// La base no terminó de leer un nodo a tiempo.
+    GrafoLento,
     /// No se pudo guardar el original.
     DiscoCaido,
     BaseCaida,
@@ -113,6 +116,16 @@ impl From<ErrorBusqueda> for ErrorApi {
     }
 }
 
+impl From<ErrorGrafo> for ErrorApi {
+    fn from(error: ErrorGrafo) -> Self {
+        match error {
+            ErrorGrafo::Sesion(error) => error.into(),
+            ErrorGrafo::Tardanza => Self::GrafoLento,
+            ErrorGrafo::Base(causa) => Self::base_caida("La lectura de un nodo", &causa),
+        }
+    }
+}
+
 impl IntoResponse for ErrorApi {
     fn into_response(self) -> Response {
         let cuerpo = |mensaje: &str| Json(json!({ "error": mensaje }));
@@ -180,6 +193,11 @@ impl IntoResponse for ErrorApi {
             Self::BusquedaLenta => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 cuerpo("La búsqueda tardó demasiado. Usa palabras más específicas."),
+            )
+                .into_response(),
+            Self::GrafoLento => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                cuerpo("La consulta tardó demasiado. Intenta de nuevo."),
             )
                 .into_response(),
             Self::DiscoCaido => (

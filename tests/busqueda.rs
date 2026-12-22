@@ -5,29 +5,30 @@ mod comun;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
-use axum::response::Response;
-use cerebro::administracion::Administracion;
-use cerebro::api;
-use cerebro::busqueda::{ErrorBusqueda, Ficha, abrir_fragmento, buscar, tokens_aprox};
+use axum::http::{StatusCode, header};
+use cerebro::busqueda::{ErrorBusqueda, Ficha, Resultado, abrir_fragmento, buscar, tokens_aprox};
 use cerebro::config::Config;
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::documentos::{a_papelera, subir_texto};
 use cerebro::fragmentar::CARACTERES_MAXIMOS;
+use cerebro::grafo::{vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
-use comun::{BasePrueba, Empresa, base_de_prueba, dar_tokens, sesion};
+use comun::{
+    BasePrueba, Cliente, Empresa, Trabajo, base_de_prueba, contar_trabajo, dar_tokens,
+    fragmento_de, sesion,
+};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::time::timeout;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 const FICHAS: usize = 10;
+const NODOS: usize = 5;
 const TOKENS_BUSQUEDA: usize = 1500;
 const TOKENS_FRAGMENTO: usize = 800;
+const SIN_RESULTADOS: &str = r#"{"fichas":[],"nodos":[]}"#;
 const EXTRACTO: usize = 240;
 
 async fn empresa(b: &BasePrueba) -> Empresa {
@@ -36,8 +37,12 @@ async fn empresa(b: &BasePrueba) -> Empresa {
     empresa
 }
 
-async fn encontrar(c: &Contexto, sujeto: Uuid, consulta: &str) -> Vec<Ficha> {
+async fn resultado(c: &Contexto, sujeto: Uuid, consulta: &str) -> Resultado {
     buscar(c, &sesion(sujeto), consulta).await.unwrap()
+}
+
+async fn encontrar(c: &Contexto, sujeto: Uuid, consulta: &str) -> Vec<Ficha> {
+    resultado(c, sujeto, consulta).await.fichas
 }
 
 async fn titulos(c: &Contexto, sujeto: Uuid, consulta: &str) -> Vec<String> {
@@ -78,15 +83,6 @@ async fn sembrar(b: &BasePrueba, area: Uuid, cuantas: i32, titulo: &str, texto: 
     .execute(&b.propietario)
     .await
     .unwrap();
-}
-
-async fn fragmento_de(b: &BasePrueba, documento: Uuid, orden: i32) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM fragmentos WHERE documento_id = $1 AND orden = $2")
-        .bind(documento)
-        .bind(orden)
-        .fetch_one(&b.propietario)
-        .await
-        .unwrap()
 }
 
 // Qué encuentra
@@ -430,46 +426,15 @@ async fn si_las_funciones_fallaran_rls_oculta_lo_ajeno() {
     }
 }
 
-/// Lo que hizo la base en cada índice y en cada tabla: recorridos, filas y bloques leídos.
-type Trabajo = BTreeMap<String, (i64, i64, i64)>;
-
-/// PostgreSQL guarda aparte lo contado hasta que la conexión lo entrega.
-async fn entregar_cuentas(c: &Contexto) {
-    sqlx::query("SELECT pg_stat_force_next_flush()")
-        .execute(&c.bases.lector)
-        .await
-        .unwrap();
-}
-
 /// Busca con una sola conexión y cuenta el trabajo.
 async fn trabajo(admin: &mut PgConnection, c: &Contexto, sujeto: Uuid, consulta: &str) -> Trabajo {
-    entregar_cuentas(c).await;
-    sqlx::query("SELECT pg_stat_reset()")
-        .execute(&mut *admin)
-        .await
-        .unwrap();
-    assert_eq!(encontrar(c, sujeto, consulta).await, [], "{consulta}");
-    entregar_cuentas(c).await;
-    let filas: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT * FROM (
-             SELECT i.indexrelname::text, i.idx_scan AS recorridos,
-                    -- La coincidencia ajena está en la lista de su palabra: es lo único distinto.
-                    CASE WHEN i.indexrelname = 'fragmentos_tsv_idx' THEN 0 ELSE i.idx_tup_read END,
-                    b.idx_blks_read + b.idx_blks_hit AS bloques
-             FROM pg_stat_user_indexes i JOIN pg_statio_user_indexes b USING (indexrelid)
-             UNION ALL
-             SELECT t.relname::text, t.seq_scan, t.seq_tup_read + coalesce(t.idx_tup_fetch, 0),
-                    b.heap_blks_read + b.heap_blks_hit
-             FROM pg_stat_user_tables t JOIN pg_statio_user_tables b USING (relid)
-         ) cuentas WHERE recorridos > 0 OR bloques > 0",
-    )
-    .fetch_all(&mut *admin)
-    .await
-    .unwrap();
-    filas
-        .into_iter()
-        .map(|(nombre, recorridos, filas, bloques)| (nombre, (recorridos, filas, bloques)))
-        .collect()
+    let mut trabajo = contar_trabajo(admin, c, async {
+        assert_eq!(encontrar(c, sujeto, consulta).await, [], "{consulta}");
+    })
+    .await;
+    // La coincidencia ajena está en la lista de su palabra: es lo único distinto.
+    trabajo.get_mut("fragmentos_tsv_idx").unwrap().1 = 0;
+    trabajo
 }
 
 /// Si una sola coincidencia ajena cambiara el trabajo, el tiempo diría que existe.
@@ -639,10 +604,23 @@ async fn maximo_10_fichas_y_1500_tokens() {
     )
     .await;
 
+    // Cada nota menciona siete nodos con los nombres más largos.
+    sqlx::query(
+        "WITH n AS (INSERT INTO nodos (id, tipo)
+                    SELECT gen_random_uuid(), 'empleado' FROM generate_series(1, 7) RETURNING id)
+         INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
+         SELECT n.id, f.id, f.documento_id, $1 FROM n, fragmentos f WHERE f.orden = 1",
+    )
+    .bind("\"\\".repeat(100))
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+
     for (consulta, escrito) in [("zafiro", "zafiro"), ("rubi", "rubí")] {
-        let fichas = encontrar(&c, e.ana_ventas, consulta).await;
-        assert_eq!(fichas.len(), FICHAS, "{consulta}");
-        for ficha in &fichas {
+        let resultado = resultado(&c, e.ana_ventas, consulta).await;
+        assert_eq!(resultado.fichas.len(), FICHAS, "{consulta}");
+        assert_eq!(resultado.nodos.len(), NODOS, "{consulta}");
+        for ficha in &resultado.fichas {
             assert!(ficha.extracto.contains(escrito), "{}", ficha.extracto);
             assert!(ficha.extracto.chars().count() <= EXTRACTO);
         }
@@ -650,8 +628,58 @@ async fn maximo_10_fichas_y_1500_tokens() {
         assert_eq!(codigo, StatusCode::OK);
         let tokens = tokens_aprox(&cuerpo);
         assert!(tokens <= TOKENS_BUSQUEDA, "{consulta}: {tokens}");
-        assert_eq!(cuerpo, serde_json::to_string(&fichas).unwrap());
+        assert_eq!(cuerpo, serde_json::to_string(&resultado).unwrap());
     }
+}
+
+/// Salen de los fragmentos de esas fichas, no de todo lo que se puede ver.
+#[tokio::test]
+async fn los_nodos_mas_mencionados_van_una_vez() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let ana = e.ana_ventas;
+    nota(
+        &c,
+        ana,
+        "1",
+        "zafiro [[dato:a]] [[dato:B]] [[dato:c]] [[dato:c]] [[dato:c]]",
+    )
+    .await;
+    nota(&c, ana, "2", "zafiro [[dato:a]] [[dato:b]]").await;
+    nota(&c, ana, "3", "zafiro [[dato:a]]").await;
+    nota(
+        &c,
+        ana,
+        "4",
+        &format!("{}otro [[dato:d]]", "zafiro.\n\n".repeat(249)),
+    )
+    .await;
+    nota(&c, ana, "5", "Aquí no está. [[empleado:á]] [[dato:B́]]").await;
+    // Lo de otra área no cuenta ni se nota.
+    for i in 0..5 {
+        nota(
+            &c,
+            e.beto_compras,
+            "6",
+            &format!("zafiro {i} [[dato:c]] [[dato:z]]"),
+        )
+        .await;
+    }
+
+    let nombres = async |sujeto, consulta: &str| -> Vec<String> {
+        let nodos = resultado(&c, sujeto, consulta).await.nodos;
+        nodos.into_iter().map(|n| n.nombre).collect()
+    };
+    // El nombre es el de la más reciente de las fichas. La nota 4 es la más relevante: por eso
+    // «d» va antes que «c».
+    for sujeto in [ana, e.ia_ventas] {
+        assert_eq!(nombres(sujeto, "zafiro").await, ["a", "b", "d", "c"]);
+    }
+    let cinco = "topacio [[dato:1]] [[dato:2]] [[dato:3]] [[dato:4]] [[dato:5]] [[dato:6]]";
+    nota(&c, ana, "7", cinco).await;
+    assert_eq!(nombres(ana, "topacio").await.len(), NODOS);
+    assert_eq!(nombres(ana, "inexistente").await, [""; 0]);
 }
 
 #[tokio::test]
@@ -1016,7 +1044,7 @@ async fn si_la_base_no_termina_se_dice_que_hacer() {
     // PostgreSQL dice así que una consulta es demasiado enredada.
     reemplazar("RAISE 'too complex' USING ERRCODE = '54000'").await;
     let respuesta = ana.get("/api/buscar?q=norte").await;
-    assert_eq!(respuesta, (StatusCode::OK, "[]".to_owned()));
+    assert_eq!(respuesta, (StatusCode::OK, SIN_RESULTADOS.to_owned()));
 }
 
 #[tokio::test]
@@ -1032,7 +1060,7 @@ async fn la_consulta_tiene_hasta_500_caracteres() {
         format!("  {}  ", "ñ".repeat(500)),
         "a ".repeat(250),
     ] {
-        assert_eq!(buscar(&c, &ana, &consulta).await.unwrap(), []);
+        assert_eq!(buscar(&c, &ana, &consulta).await.unwrap().fichas, []);
     }
     let larga = buscar(&c, &ana, &"a".repeat(501)).await;
     assert!(matches!(larga, Err(ErrorBusqueda::ConsultaLarga)));
@@ -1040,62 +1068,39 @@ async fn la_consulta_tiene_hasta_500_caracteres() {
 
 // API
 
-struct Cliente {
-    contexto: Contexto,
-    token: String,
-}
-
-impl Cliente {
-    async fn nuevo(b: &BasePrueba, sujeto: Uuid) -> Self {
-        let admin = Administracion::conectar(&b.config).await.unwrap();
-        Self {
-            contexto: b.contexto(),
-            token: admin.crear_token(sujeto, 1, false).await.unwrap().texto,
-        }
-    }
-
-    async fn peticion(&self, ruta: &str) -> Response {
-        let peticion = Request::get(ruta)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
-            .body(Body::empty())
-            .unwrap();
-        api::rutas(self.contexto.clone())
-            .oneshot(peticion)
-            .await
-            .unwrap()
-    }
-
-    async fn get(&self, ruta: &str) -> (StatusCode, String) {
-        let respuesta = self.peticion(ruta).await;
-        let codigo = respuesta.status();
-        let cuerpo = to_bytes(respuesta.into_body(), 64 * 1024).await.unwrap();
-        (codigo, String::from_utf8(cuerpo.to_vec()).unwrap())
-    }
-}
-
 #[tokio::test]
 async fn la_api_busca_y_abre() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
-    let documento = nota(&c, e.ana_ventas, "Precios", "\n\nEl zafiro\ncuesta 5").await;
+    let documento = nota(
+        &c,
+        e.ana_ventas,
+        "Precios",
+        "\n\nEl zafiro\ncuesta 5 [[cliente:Joyas]]",
+    )
+    .await;
     let fragmento = fragmento_de(&b, documento, 1).await;
     let ana = Cliente::nuevo(&b, e.ana_ventas).await;
 
     let (codigo, cuerpo) = ana.get("/api/buscar?q=Zafir%C3%B3").await;
     assert_eq!(codigo, StatusCode::OK);
-    let fichas: Value = serde_json::from_str(&cuerpo).unwrap();
-    let fecha = fichas[0]["fecha"].clone();
+    let resultado: Value = serde_json::from_str(&cuerpo).unwrap();
+    let fecha = resultado["fichas"][0]["fecha"].clone();
+    let nodo = resultado["nodos"][0]["id"].clone();
     assert_eq!(
-        fichas,
-        json!([{
-            "fragmento": fragmento,
-            "documento": documento,
-            "titulo": "Precios",
-            "ubicacion": "renglón 3",
-            "extracto": "El zafiro cuesta 5",
-            "fecha": fecha,
-        }])
+        resultado,
+        json!({
+            "fichas": [{
+                "fragmento": fragmento,
+                "documento": documento,
+                "titulo": "Precios",
+                "ubicacion": "renglón 3",
+                "extracto": "El zafiro cuesta 5 [[cliente:Joyas]]",
+                "fecha": fecha,
+            }],
+            "nodos": [{ "id": nodo, "nombre": "Joyas", "tipo": "entidad" }],
+        })
     );
 
     let (codigo, cuerpo) = ana.get(&format!("/api/fragmentos/{fragmento}")).await;
@@ -1107,7 +1112,7 @@ async fn la_api_busca_y_abre() {
             "titulo": "Precios",
             "ubicacion": "renglón 3",
             "fecha": fecha,
-            "texto": "\n\nEl zafiro\ncuesta 5",
+            "texto": "\n\nEl zafiro\ncuesta 5 [[cliente:Joyas]]",
         })
     );
 
@@ -1119,7 +1124,7 @@ async fn la_api_busca_y_abre() {
     ] {
         assert_eq!(
             ana.get(ruta).await,
-            (StatusCode::OK, "[]".to_owned()),
+            (StatusCode::OK, SIN_RESULTADOS.to_owned()),
             "{ruta}"
         );
     }
@@ -1175,6 +1180,7 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
     b.bases = Bases::conectar(&b.config).await.unwrap();
     let ana = Cliente::nuevo(&b, e.ana_ventas).await;
     let abrir = |id: Uuid| format!("/api/fragmentos/{id}");
+    let nodo = |id: Uuid| format!("/api/nodos/{id}");
 
     for (ruta, codigo) in [
         ("/api/buscar?q=norte".to_owned(), StatusCode::OK),
@@ -1184,6 +1190,11 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
         (abrir(e.factura.fragmento), StatusCode::NOT_FOUND),
         (abrir(Uuid::new_v4()), StatusCode::NOT_FOUND),
         (abrir(Uuid::nil()) + "x", StatusCode::NOT_FOUND),
+        (nodo(e.nodo_comun), StatusCode::OK),
+        (nodo(e.factura.nodo), StatusCode::NOT_FOUND),
+        (nodo(Uuid::new_v4()), StatusCode::NOT_FOUND),
+        (nodo(e.nodo_comun) + "/vecinos", StatusCode::OK),
+        (nodo(e.factura.nodo) + "/vecinos", StatusCode::NOT_FOUND),
     ] {
         let inicio = Instant::now();
         let respuesta = async { (ana.get(&ruta).await.0, inicio.elapsed()) };
@@ -1387,6 +1398,7 @@ async fn sembrar_medio_millon(b: &BasePrueba, e: &Empresa) {
         .execute(&mut admin)
         .await
         .unwrap();
+    sembrar_grafo(&mut admin).await;
     sqlx::raw_sql(
         "SET maintenance_work_mem = '512MB';
          CREATE INDEX fragmentos_tsv_idx ON fragmentos USING gin (tsv);",
@@ -1398,6 +1410,51 @@ async fn sembrar_medio_millon(b: &BasePrueba, e: &Empresa) {
         .execute(&mut admin)
         .await
         .unwrap();
+}
+
+/// «popular» está en 100,000 fragmentos, los dos primeros de cada documento, y se conecta con
+/// 500 productos y con 10,000 clientes. «ajeno» está en 45,000, todos de compras.
+async fn sembrar_grafo(admin: &mut PgConnection) {
+    sqlx::raw_sql(
+        "SET session_replication_role = replica;
+         CREATE TEMP TABLE m AS
+             SELECT md5('f' || d || '-' || orden)::uuid AS fragmento,
+                    md5('d' || d)::uuid AS documento, d, orden,
+                    'producto ' || abs(hashint4(d * 2 + orden) % 500) AS producto,
+                    'cliente ' || d AS cliente
+             FROM generate_series(1, 50000) d, generate_series(0, 2) orden;
+         INSERT INTO nodos (id, tipo)
+             SELECT md5(nodo)::uuid, 'entidad' FROM (
+                 VALUES ('popular'), ('ajeno')
+                 UNION ALL SELECT DISTINCT producto FROM m WHERE orden < 2
+                 UNION ALL SELECT cliente FROM m WHERE orden = 0 AND d % 5 < 1
+             ) n (nodo);
+         INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
+             SELECT md5('popular')::uuid, fragmento, documento, 'Mi Empresa ' || d % 3
+                 FROM m WHERE orden < 2
+             UNION ALL SELECT md5(producto)::uuid, fragmento, documento, producto
+                 FROM m WHERE orden < 2
+             UNION ALL SELECT md5(cliente)::uuid, fragmento, documento, cliente
+                 FROM m WHERE orden = 0 AND d % 5 < 1
+             UNION ALL SELECT md5('ajeno')::uuid, fragmento, documento, 'Ajeno'
+                 FROM m WHERE orden = 2 AND d % 10 > 0;
+         INSERT INTO conexiones (id, origen, destino, tipo)
+             SELECT DISTINCT md5('vende ' || producto)::uuid, md5('popular')::uuid,
+                    md5(producto)::uuid, 'vende'
+                 FROM m WHERE orden < 2
+             UNION ALL SELECT md5('compra ' || cliente)::uuid, md5(cliente)::uuid,
+                    md5('popular')::uuid, 'compra'
+                 FROM m WHERE orden = 0 AND d % 5 < 1;
+         INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
+             SELECT md5('vende ' || producto)::uuid, fragmento, documento, 'regla'
+                 FROM m WHERE orden < 2
+             UNION ALL SELECT md5('compra ' || cliente)::uuid, fragmento, documento, 'regla'
+                 FROM m WHERE orden = 0 AND d % 5 < 1;
+         DROP TABLE m;",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
 }
 
 async fn sembrar_parte(b: &BasePrueba, e: &Empresa, parte: i32) {
@@ -1477,6 +1534,33 @@ async fn medianas<const N: usize>(
     })
 }
 
+/// Lo que tardan la ficha y los vecinos de cada nodo, por mediana.
+async fn medianas_del_grafo<const N: usize>(
+    c: &Contexto,
+    sujeto: Uuid,
+    nodos: [(Uuid, usize); N],
+) -> [[Duration; 2]; N] {
+    let mut tiempos = [(); N].map(|()| [Vec::new(), Vec::new()]);
+    for _ in 0..VECES {
+        for ((nodo, conocidos), [fichas, vecindades]) in nodos.iter().zip(&mut tiempos) {
+            let inicio = Instant::now();
+            let ficha = ver_ficha(c, &sesion(sujeto), *nodo).await.unwrap();
+            fichas.push(inicio.elapsed());
+            assert_eq!(ficha.is_some(), *conocidos > 0);
+            let inicio = Instant::now();
+            let vecindad = vecinos(c, &sesion(sujeto), *nodo, None).await.unwrap();
+            vecindades.push(inicio.elapsed());
+            assert_eq!(vecindad.map_or(0, |v| v.vecinos.len()), *conocidos);
+        }
+    }
+    tiempos.map(|suyos| {
+        suyos.map(|mut suyos| {
+            suyos.sort();
+            suyos[VECES / 2]
+        })
+    })
+}
+
 /// Con `--release -- --ignored --nocapture` muestra los tiempos. Los límites son para quien ve
 /// una parte; al dueño, que lo ve todo, solo lo detiene el de la base.
 #[tokio::test]
@@ -1516,7 +1600,7 @@ async fn medio_millon_en_menos_de_300_ms() {
         for _ in 0..5 {
             let inicio = Instant::now();
             match buscar(&c, &sesion(e.dueno), consulta).await {
-                Ok(fichas) => assert_eq!(fichas.len(), FICHAS),
+                Ok(encontrado) => assert_eq!(encontrado.fichas.len(), FICHAS),
                 Err(ErrorBusqueda::Tardanza) => println!("la base cortó la siguiente"),
                 Err(error) => panic!("{error:?}"),
             }
@@ -1525,8 +1609,53 @@ async fn medio_millon_en_menos_de_300_ms() {
         println!("dueño, «{consulta}»: {tomas:?} ms");
     }
 
+    // Un nodo popular, como el RFC de la propia empresa.
+    let [popular, producto, ajeno]: [Uuid; 3] = sqlx::query_scalar(
+        "SELECT md5(nodo)::uuid
+         FROM unnest(ARRAY['popular', 'producto 7', 'ajeno']) WITH ORDINALITY u (nodo, lugar)
+         ORDER BY lugar",
+    )
+    .fetch_all(&b.propietario)
+    .await
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let nodos = [
+        (popular, 20),
+        (producto, 1),
+        (ajeno, 0),
+        (Uuid::new_v4(), 0),
+    ];
+    let nombres = ["popular", "común", "ajeno", "inexistente"];
+    let tiempos = medianas_del_grafo(&c, e.luis_ventas, nodos).await;
+    for (nombre, [ficha, vecinos]) in nombres.into_iter().zip(tiempos) {
+        println!("ve 10 %, nodo {nombre}: ficha {ficha:.1?}, vecinos {vecinos:.1?}");
+        for tiempo in [ficha, vecinos] {
+            if tiempo >= LIMITE_UNA {
+                lentas.push((nombre, tiempo));
+            }
+        }
+    }
+    let [
+        _,
+        _,
+        [ficha_ajena, vecinos_ajenos],
+        [sin_ficha, sin_vecinos],
+    ] = tiempos;
+    let [del_popular, del_comun] =
+        medianas_del_grafo(&c, e.dueno, [(popular, 20), (producto, 1)]).await;
+    println!("dueño, ficha y vecinos: popular {del_popular:.1?}, común {del_comun:.1?}");
+
     // Lo que tarda no debe decir si existe algo ajeno.
     let mut distintas = Vec::new();
+    for (parte, con, sin) in [
+        ("ficha", ficha_ajena, sin_ficha),
+        ("vecinos", vecinos_ajenos, sin_vecinos),
+    ] {
+        if con.abs_diff(sin) > sin / 4 {
+            distintas.push((parte, "", con, sin));
+        }
+    }
     for (existe, no_existe) in [
         ("quiroz", "quirozz"),
         ("mariana quiroz 48250", "mariana quiroz 48251"),

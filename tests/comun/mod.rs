@@ -7,12 +7,18 @@
 // Cada archivo de pruebas compila este módulo por su cuenta y usa solo una parte.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::Duration;
 
+use axum::body::{Body, to_bytes};
+use axum::http::request::Builder;
+use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
+use cerebro::administracion::Administracion;
+use cerebro::api;
 use cerebro::config::{Config, Usuario};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
@@ -22,6 +28,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, OnceCell};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const PREFIJO: &str = "cerebro_prueba_";
@@ -488,4 +495,102 @@ async fn publicar(
         nodo,
         conexion,
     }
+}
+
+pub async fn fragmento_de(b: &BasePrueba, documento: Uuid, orden: i32) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM fragmentos WHERE documento_id = $1 AND orden = $2")
+        .bind(documento)
+        .bind(orden)
+        .fetch_one(&b.propietario)
+        .await
+        .unwrap()
+}
+
+/// Lo que hizo la base en cada índice y en cada tabla: recorridos, filas y bloques leídos.
+pub type Trabajo = BTreeMap<String, (i64, i64, i64)>;
+
+/// El contexto debe tener una sola conexión de lectura.
+pub async fn contar_trabajo(
+    admin: &mut PgConnection,
+    c: &Contexto,
+    lectura: impl Future<Output = ()>,
+) -> Trabajo {
+    entregar_cuentas(c).await;
+    sqlx::query("SELECT pg_stat_reset()")
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    lectura.await;
+    entregar_cuentas(c).await;
+    let filas: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT * FROM (
+             SELECT i.indexrelname::text, i.idx_scan AS recorridos, i.idx_tup_read,
+                    b.idx_blks_read + b.idx_blks_hit AS bloques
+             FROM pg_stat_user_indexes i JOIN pg_statio_user_indexes b USING (indexrelid)
+             UNION ALL
+             SELECT t.relname::text, t.seq_scan, t.seq_tup_read + coalesce(t.idx_tup_fetch, 0),
+                    b.heap_blks_read + b.heap_blks_hit
+             FROM pg_stat_user_tables t JOIN pg_statio_user_tables b USING (relid)
+         ) cuentas WHERE recorridos > 0 OR bloques > 0",
+    )
+    .fetch_all(&mut *admin)
+    .await
+    .unwrap();
+    filas
+        .into_iter()
+        .map(|(nombre, recorridos, filas, bloques)| (nombre, (recorridos, filas, bloques)))
+        .collect()
+}
+
+/// PostgreSQL guarda aparte lo contado hasta que la conexión lo entrega.
+async fn entregar_cuentas(c: &Contexto) {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&c.bases.lector)
+        .await
+        .unwrap();
+}
+
+/// Alguien que lee por la API, con su token.
+pub struct Cliente {
+    pub contexto: Contexto,
+    pub token: String,
+}
+
+impl Cliente {
+    pub async fn nuevo(b: &BasePrueba, sujeto: Uuid) -> Self {
+        let admin = Administracion::conectar(&b.config).await.unwrap();
+        Self {
+            contexto: b.contexto(),
+            token: admin.crear_token(sujeto, 1, false).await.unwrap().texto,
+        }
+    }
+
+    pub async fn peticion(&self, ruta: &str) -> Response {
+        self.enviar(Request::get(ruta), Body::empty()).await
+    }
+
+    async fn enviar(&self, peticion: Builder, cuerpo: Body) -> Response {
+        let peticion = peticion
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .body(cuerpo)
+            .unwrap();
+        api::rutas(self.contexto.clone())
+            .oneshot(peticion)
+            .await
+            .unwrap()
+    }
+
+    pub async fn get(&self, ruta: &str) -> (StatusCode, String) {
+        leer(self.peticion(ruta).await).await
+    }
+
+    pub async fn post(&self, ruta: &str, cuerpo: &'static str) -> (StatusCode, String) {
+        leer(self.enviar(Request::post(ruta), cuerpo.into()).await).await
+    }
+}
+
+async fn leer(respuesta: Response) -> (StatusCode, String) {
+    let codigo = respuesta.status();
+    let cuerpo = to_bytes(respuesta.into_body(), 64 * 1024).await.unwrap();
+    (codigo, String::from_utf8(cuerpo.to_vec()).unwrap())
 }

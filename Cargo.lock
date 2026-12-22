@@ -154,6 +154,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tower",
+ "unicode-normalization",
  "uuid",
 ]
 
