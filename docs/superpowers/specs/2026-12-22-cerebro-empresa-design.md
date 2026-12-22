@@ -1,6 +1,6 @@
 # Cerebro de empresa: diseño
 
-Fecha: 22 de diciembre de 2026. Estado: **por aprobar**.
+Fecha: 22 de diciembre de 2026. Estado: **aprobado por el usuario el 22 de diciembre de 2026**, con más fuentes pedidas en ese mismo mensaje (sección 4.1).
 Lo marcado con (P) es propuesta de Claude, no algo que haya pedido el usuario.
 
 ## 1. Qué es y para qué
@@ -30,9 +30,9 @@ La meta es que una IA proactiva encuentre **problemas que la empresa no sabía q
 
 | Etapa | Contenido |
 |---|---|
-| **1. Base** | Archivos, imágenes, una base SQL, grafo, permisos, web, API, MCP y skills |
+| **1. Base** | PDF, Word, Excel, presentaciones, fotos, notas, una base SQL, Google Drive y Sheets, grafo, permisos, web, API, MCP y skills |
 | **2. Vigilante** | Revisión programada, revisión al llegar información nueva y 3 a 5 tipos de hallazgos que valgan dinero |
-| **3. Expansión** | NoSQL, más conectores, nóminas reales, OAuth y más áreas |
+| **3. Expansión** | Video y audio, NoSQL, bases vectoriales, OneDrive, Dropbox, S3, nóminas reales, OAuth y más áreas |
 
 Este documento detalla la etapa 1. Las etapas 2 y 3 tendrán su propio diseño; aquí solo se deja listo lo que necesitan. Durante la etapa 1 se busca a mano algún problema real con los datos del piloto, para saber pronto si el vigilante vale la pena.
 
@@ -72,15 +72,49 @@ El usuario eligió la A el 22 de diciembre de 2026.
 - **Los embeddings se calculan localmente** dentro del programa (P).
 - **El lector de archivos corre en un proceso separado**, con límite de memoria y tiempo y sin acceso a la red ni a la base. Un PDF dañado o malicioso no debe tumbar el cerebro (P).
 
-### Piezas candidatas
-Se confirman con una prueba corta al empezar.
+### Tecnologías
+Licencias revisadas el 22 de diciembre de 2026.
 
-| Función | Pieza |
-|---|---|
-| MCP | SDK oficial de Rust (`modelcontextprotocol/rust-sdk`) |
-| Leer PDF, Office e imágenes | `xberg` (MIT, incluye OCR) |
-| Tablas de Excel | `calamine` (MIT) |
-| PostgreSQL | `sqlx` y `pgvector` |
+| Función | Tecnología | Licencia |
+|---|---|---|
+| Web y API | `axum` | MIT |
+| MCP | `rmcp`, SDK oficial de Rust | Apache 2.0 / MIT |
+| Base, grafo y permisos | PostgreSQL con `sqlx` | PostgreSQL / Apache 2.0 o MIT |
+| Vectores | `pgvector` | PostgreSQL |
+| Leer documentos, OCR y audio | `xberg` | MIT |
+| Tablas de Excel | `calamine` | MIT |
+| Embeddings | `Qwen3-Embedding-0.6B` con `ort` o `fastembed` | Apache 2.0 |
+| Drive, OneDrive, Dropbox, S3 | `opendal` | Apache 2.0 |
+| SQL Server | `tiberius` | Apache 2.0 o MIT |
+| MongoDB y Qdrant | sus clientes oficiales de Rust | Apache 2.0 |
+| Página web y grafo visual | Svelte y Sigma.js | MIT |
+| IA local (opcional) | Ollama con un modelo Apache 2.0, como Qwen3.5 | MIT / Apache 2.0 |
+
+**No se incluyen en el producto:**
+- **n8n:** su licencia limita el uso comercial. La empresa puede conectar el suyo por la API.
+- **MinIO:** AGPL y archivado. Los originales van en disco.
+- **FFmpeg:** su licencia depende de cómo se compile (LGPL o GPL). Si hace falta para sacar imágenes de un video, será un componente opcional aparte.
+
+La construcción revisa las licencias de todas las dependencias con `cargo deny` y falla si aparece una no permitida.
+
+## 4.1 Fuentes
+
+Todo llega al **mismo cerebro central**; los subcerebros salen de él como vistas (sección 8). Cada fuente se agrega con la misma interfaz, sin cambiar el resto.
+
+| Fuente | Cómo entra | Etapa |
+|---|---|---|
+| PDF, Word, notas, fotos, presentaciones | Texto y OCR; las presentaciones incluyen notas del orador | 1 |
+| Excel y CSV | Tablas consultables | 1 |
+| Una base SQL | En vivo, solo lectura | 1 |
+| Google Drive | Carpetas elegidas; cada una con su área | 1 |
+| Google Sheets | Como tablas, igual que Excel | 1 |
+| Video y audio | Transcripción con minuto exacto; las imágenes del video requieren un modelo con visión | 3 |
+| MongoDB y otras NoSQL | En vivo, solo lectura; se infieren los campos | 3 |
+| Bases vectoriales, como Qdrant | Se lee el texto guardado y se recalculan los vectores | 3 |
+| OneDrive, Dropbox, S3 | Igual que Drive | 3 |
+
+- **Google:** acceso de solo lectura con la cuenta o aplicación de cada empresa. Se revisan cambios cada 5 minutos (P), porque los avisos instantáneos requieren una dirección pública. Los permisos de Drive no se copian: manda el área asignada a la carpeta.
+- **Vectores ajenos:** no se mezclan con los nuestros, porque cada modelo genera vectores incompatibles. Si solo hay vectores sin texto, no se pueden aprovechar.
 
 ## 5. Cómo entra la información
 
@@ -92,7 +126,7 @@ Se confirman con una prueba corta al empezar.
 
 | Tipo | Tratamiento |
 |---|---|
-| PDF, Word, TXT, notas | Texto en fragmentos, con página o sección |
+| PDF, Word, TXT, notas, presentaciones | Texto en fragmentos, con página, sección o diapositiva |
 | Imágenes y escaneados | OCR; descripción de la foto solo si hay un modelo con visión |
 | Excel y CSV | Tablas consultables, con hoja y fila |
 | Factura XML (CFDI) (P) | Lectura por reglas: RFC, conceptos, importes |
