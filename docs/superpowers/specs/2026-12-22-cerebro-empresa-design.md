@@ -236,6 +236,19 @@ Todas son de solo lectura. La API ofrece lo mismo, además de subir archivos con
 
 **Límite de la etapa 1:** acceso por token, para clientes que permiten configurarlo, como Claude Code. ChatGPT y Claude web se conectan desde internet y normalmente necesitan OAuth y una dirección HTTPS pública; eso queda para la etapa 3.
 
+### Encontrar lo más probable, rápido
+
+Pedido por el usuario: que funcione como un buscador, con una descripción por archivo, y que siga siendo rápido con 10 TB de archivos.
+
+- **Descripción por documento:** de qué trata, tipo, fechas, personas, empresas y palabras clave. Se arma al subirlo: con reglas siempre, y con el modelo que elija la empresa si lo hay. Tiene los mismos permisos que su documento, y una persona puede corregirla. Si el área es «solo IA local», no la escribe una IA externa.
+- **Se busca a la vez en las descripciones y en los fragmentos.** La descripción sola no basta: puede omitir un dato que está en la página 87.
+- **Tres señales que se combinan en un solo orden:** palabras exactas, significado y conexiones del grafo. Influyen también la fecha y el tipo de documento. Un RFC, folio o nombre exacto va primero.
+- **Resultado:** los documentos más probables con el fragmento que lo prueba. Si nada se parece lo suficiente, se dice que no se encontró.
+- **Los archivos originales no se recorren al buscar.** Solo se consultan el texto extraído y sus índices, que pesan mucho menos.
+- **Crecimiento (P):** vectores por documento para todo; vectores por fragmento solo donde quepan en el equipo. Índices divididos si una sola tabla deja de cumplir la meta.
+- **Metas (P):** la mitad de las búsquedas de una persona de un área en menos de 0.3 s y 95 de cada 100 en menos de 1 s. Se mide por escalones de 500 mil, 5 millones y 50 millones de fragmentos, y no se promete un tamaño que no se haya medido.
+- Toda señal nueva pasa las mismas pruebas de permisos y de pistas por tiempo que la búsqueda por palabras.
+
 ### Cada empresa elige su IA
 Decisión del usuario: la IA es opción de cada empresa y puede combinar las tres formas.
 
