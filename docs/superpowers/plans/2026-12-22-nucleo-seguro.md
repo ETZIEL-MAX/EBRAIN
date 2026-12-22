@@ -192,11 +192,11 @@ El token es `crb_` más 32 bytes aleatorios en base64url. Se guarda su SHA-256 y
 |---|---|---|
 | Confirmar | Dueño, o la persona que lo subió si es responsable de **todas** las áreas pedidas | `por_revisar`; exige un área o más |
 | Cambiar áreas | Solo el dueño; reemplaza la lista completa | `listo` |
-| Papelera | Dueño, o responsable de **todas** las áreas del documento | `listo`, o `por_revisar` propio |
-| Restaurar | Solo el dueño; regresa a `por_revisar` | `papelera` |
+| Papelera | Dueño, o responsable de **todas** las áreas del documento | `listo`, o `por_revisar`: el propio, o cualquiera si es el dueño |
+| Restaurar | Solo el dueño; regresa como estaba: `listo` con sus mismas áreas, o `por_revisar` si nunca se publicó | `papelera` |
 
 - Una IA no puede ninguna de las cuatro.
-- Subir exige `puede_subir`. Todo entra como `por_revisar`. Si es persona y eligió un área donde es responsable, o es responsable de una sola y no eligió, se confirma en la misma transacción.
+- Subir exige `puede_subir`. Todo entra como `por_revisar`. Si es persona y eligió un área donde es responsable, o es responsable de una sola y no eligió, se confirma en la misma transacción. El dueño publica directo en cualquier área que elija.
 - `repetido` es verdadero solo si el sujeto **ya puede ver** otro documento con esa huella; entonces devuelve ese y no crea otro.
 - Texto UTF-8 y, si no es válido, Windows-1252. Límite de 10 MB.
 - El original se guarda en `CEREBRO_DATOS/originales/ab/<sha256>`, con archivo temporal y `rename`, antes de la transacción. Nunca se usa el nombre que dio el usuario.
