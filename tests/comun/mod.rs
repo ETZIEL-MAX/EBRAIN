@@ -19,6 +19,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, OnceCell};
+use uuid::Uuid;
 
 const PREFIJO: &str = "cerebro_prueba_";
 /// Primer número de los candados que marcan una corrida como viva.
@@ -235,4 +236,194 @@ async fn borrar_restos(conexion: &mut PgConnection) -> sqlx::Result<()> {
             .await?;
     }
     Ok(())
+}
+
+/// Empresa inventada: tres áreas, cinco sujetos y cuatro documentos publicados.
+pub struct Empresa {
+    pub dueno: Uuid,
+    /// Responsable de ventas.
+    pub ana_ventas: Uuid,
+    /// Responsable de compras.
+    pub beto_compras: Uuid,
+    /// Lector de ventas.
+    pub luis_ventas: Uuid,
+    /// IA externa con acceso a ventas.
+    pub ia_ventas: Uuid,
+    pub ventas: Uuid,
+    pub compras: Uuid,
+    /// Restringida y solo para IA local.
+    pub nominas: Uuid,
+    /// «Cotización Norte», de ventas. La subió Ana.
+    pub cotizacion: Documento,
+    /// «Factura Acero», de compras. La subió Beto.
+    pub factura: Documento,
+    /// «Sueldos», de nóminas. Lo subió el dueño.
+    pub sueldos: Documento,
+    /// «Plan de comisiones», de ventas y nóminas. Lo subió el dueño.
+    pub plan: Documento,
+    /// Nodo mencionado en los cuatro documentos.
+    pub nodo_comun: Uuid,
+    /// Conexión del nodo común consigo mismo, con una prueba en cada documento.
+    pub conexion_comun: Uuid,
+}
+
+/// Un documento con una versión, un fragmento y un nodo propio unido al nodo común.
+pub struct Documento {
+    pub id: Uuid,
+    pub version: Uuid,
+    pub fragmento: Uuid,
+    pub nodo: Uuid,
+    pub conexion: Uuid,
+}
+
+pub async fn empresa(b: &BasePrueba) -> Empresa {
+    let [ventas, compras, nominas] = [(); 3].map(|()| Uuid::new_v4());
+    for (id, nombre, delicada) in [
+        (ventas, "ventas", false),
+        (compras, "compras", false),
+        (nominas, "nominas", true),
+    ] {
+        sqlx::query(
+            "INSERT INTO areas (id, nombre, restringida, solo_ia_local) VALUES ($1, $2, $3, $3)",
+        )
+        .bind(id)
+        .bind(nombre)
+        .bind(delicada)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    }
+
+    let dueno = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sujetos (id, tipo, nombre, es_dueno, externo)
+         VALUES ($1, 'persona', 'dueno', true, false)",
+    )
+    .bind(dueno)
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    let ana_ventas = persona(b, "ana_ventas", ventas, "responsable").await;
+    let beto_compras = persona(b, "beto_compras", compras, "responsable").await;
+    let luis_ventas = persona(b, "luis_ventas", ventas, "lector").await;
+    let ia_ventas = ia(b, "ia_ventas", true, &[ventas]).await;
+
+    let [nodo_comun, conexion_comun] = [(); 2].map(|()| Uuid::new_v4());
+    sqlx::query("INSERT INTO nodos (id, tipo) VALUES ($1, 'proyecto')")
+        .bind(nodo_comun)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO conexiones (id, origen, destino, tipo) VALUES ($1, $2, $2, 'sigue')")
+        .bind(conexion_comun)
+        .bind(nodo_comun)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    let grafo = (nodo_comun, conexion_comun);
+
+    Empresa {
+        dueno,
+        ana_ventas,
+        beto_compras,
+        luis_ventas,
+        ia_ventas,
+        ventas,
+        compras,
+        nominas,
+        cotizacion: publicar(b, "Cotización Norte", ana_ventas, &[ventas], grafo).await,
+        factura: publicar(b, "Factura Acero", beto_compras, &[compras], grafo).await,
+        sueldos: publicar(b, "Sueldos", dueno, &[nominas], grafo).await,
+        plan: publicar(b, "Plan de comisiones", dueno, &[ventas, nominas], grafo).await,
+        nodo_comun,
+        conexion_comun,
+    }
+}
+
+async fn persona(b: &BasePrueba, nombre: &str, area: Uuid, rol: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sujetos (id, tipo, nombre, externo) VALUES ($1, 'persona', $2, false)",
+    )
+    .bind(id)
+    .bind(nombre)
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    dar_area(b, id, area, rol).await;
+    id
+}
+
+/// Agrega una IA que puede leer esas áreas.
+pub async fn ia(b: &BasePrueba, nombre: &str, externa: bool, areas: &[Uuid]) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO sujetos (id, tipo, nombre, externo) VALUES ($1, 'ia', $2, $3)")
+        .bind(id)
+        .bind(nombre)
+        .bind(externa)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    for area in areas {
+        dar_area(b, id, *area, "lector").await;
+    }
+    id
+}
+
+async fn dar_area(b: &BasePrueba, sujeto: Uuid, area: Uuid, rol: &str) {
+    sqlx::query("INSERT INTO sujeto_areas (sujeto_id, area_id, rol) VALUES ($1, $2, $3)")
+        .bind(sujeto)
+        .bind(area)
+        .bind(rol)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+}
+
+async fn publicar(
+    b: &BasePrueba,
+    titulo: &str,
+    subido_por: Uuid,
+    areas: &[Uuid],
+    (nodo_comun, conexion_comun): (Uuid, Uuid),
+) -> Documento {
+    let [id, version, fragmento, nodo, conexion] = [(); 5].map(|()| Uuid::new_v4());
+    sqlx::query(
+        "WITH
+         d AS (INSERT INTO documentos (id, titulo, clase, estado, subido_por)
+               VALUES ($1, $2, 'archivo', 'listo', $3)),
+         a AS (INSERT INTO documento_areas (documento_id, area_id) SELECT $1, unnest($4)),
+         v AS (INSERT INTO versiones
+                   (id, documento_id, numero, huella, tipo_mime, tamano, ruta_relativa,
+                    lectura, vigente)
+               VALUES ($5, $1, 1, sha256(convert_to($2, 'UTF8')), 'text/plain', 1, 'x', 'lista', true)),
+         f AS (INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
+               VALUES ($6, $5, $1, 0, '{}', $2)),
+         n AS (INSERT INTO nodos (id, tipo) VALUES ($7, 'dato')),
+         m AS (INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
+               VALUES ($7, $6, $1, $2), ($8, $6, $1, 'común')),
+         c AS (INSERT INTO conexiones (id, origen, destino, tipo) VALUES ($9, $7, $8, 'cita'))
+         INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
+         VALUES ($9, $6, $1, 'regla'), ($10, $6, $1, 'regla')",
+    )
+    .bind(id)
+    .bind(titulo)
+    .bind(subido_por)
+    .bind(areas)
+    .bind(version)
+    .bind(fragmento)
+    .bind(nodo)
+    .bind(nodo_comun)
+    .bind(conexion)
+    .bind(conexion_comun)
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    Documento {
+        id,
+        version,
+        fragmento,
+        nodo,
+        conexion,
+    }
 }
