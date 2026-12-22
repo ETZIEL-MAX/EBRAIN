@@ -9,21 +9,20 @@ use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::middleware::{self, Next};
-use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::busqueda::{self, ErrorBusqueda, FragmentoAbierto, Resultado};
+use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
-use crate::grafo::{self, ErrorGrafo, FichaNodo, Vecinos};
-use crate::paso::a_paso;
+use crate::grafo::{self, FichaNodo, Vecinos};
+use crate::paso::{a_paso, hasta_el_paso};
 use crate::sesion::{self, ErrorSesion, Sesion};
 use crate::turnos::Turno;
 
@@ -31,16 +30,12 @@ use crate::turnos::Turno;
 const JSON_MAXIMO: usize = 16 * 1024;
 
 pub fn rutas(contexto: Contexto) -> Router {
-    // Lo que tardan no debe decir si existe algo ajeno.
-    let lecturas = Router::new()
+    Router::new()
+        .route("/salud", get(salud))
         .route("/api/buscar", get(buscar))
         .route("/api/fragmentos/{id}", get(abrir_fragmento))
         .route("/api/nodos/{id}", get(ver_ficha))
         .route("/api/nodos/{id}/vecinos", get(vecinos))
-        .route_layer(middleware::from_fn_with_state(contexto.clone(), en_pasos));
-    Router::new()
-        .merge(lecturas)
-        .route("/salud", get(salud))
         .route(
             "/api/documentos",
             post(subir).layer(DefaultBodyLimit::max(TAMANO_MAXIMO)),
@@ -57,10 +52,6 @@ pub fn rutas(contexto: Contexto) -> Router {
         .route("/api/documentos/{id}/restaurar", post(restaurar))
         .fallback(async || ErrorApi::NoEncontrado)
         .with_state(contexto)
-}
-
-async fn en_pasos(State(contexto): State<Contexto>, peticion: Request, sigue: Next) -> Response {
-    a_paso(contexto.paso, sigue.run(peticion)).await
 }
 
 async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
@@ -102,20 +93,23 @@ async fn subir(
             StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::DemasiadoGrande,
             _ => ErrorApi::MalEscrita,
         })?;
-    let paso = contexto.paso;
-    // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y el turno
-    // no queda libre antes de tiempo.
+    // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y los turnos no
+    // quedan libres antes de tiempo. El de subir se queda completo hasta la respuesta, también
+    // el lugar que es de todos: son dos, y una persona puede ocuparlos con dos tokens.
     let subida = tokio::spawn(async move {
-        let _turno = turno;
-        documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area).await
-    });
-    // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
-    // dónde cae el borde.
-    let subida = a_paso(paso, async {
-        let subida = subida.await;
-        if let Ok(Ok(subida)) = &subida {
-            tokio::time::sleep(subida.espera).await;
-        }
+        // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
+        // dónde cae el borde.
+        let subida = a_paso(contexto.paso, async {
+            let subida =
+                documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area)
+                    .await;
+            if let Ok(subida) = &subida {
+                tokio::time::sleep(subida.espera).await;
+            }
+            subida
+        })
+        .await;
+        drop((turno, sesion));
         subida
     });
     let subida = subida
@@ -214,8 +208,11 @@ async fn buscar(
     sesion: EnTurno,
     pregunta: Result<Query<Pregunta>, QueryRejection>,
 ) -> Result<Json<Resultado>, ErrorApi> {
-    let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
-    Ok(Json(busqueda::buscar(&contexto, &sesion, &q).await?))
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
+        Ok(busqueda::buscar(&contexto, &sesion, &q).await?)
+    };
+    sesion.leer(contexto, lectura).await
 }
 
 async fn abrir_fragmento(
@@ -223,13 +220,12 @@ async fn abrir_fragmento(
     sesion: EnTurno,
     id: Identificador,
 ) -> Result<Json<FragmentoAbierto>, ErrorApi> {
-    let id = identificador(id)?;
-    // En su propia tarea: si quien pide se va, la base sigue ocupada y el turno también.
-    tokio::spawn(async move { busqueda::abrir_fragmento(&contexto, &sesion, id).await })
-        .await
-        .map_err(|error| ErrorBusqueda::Base(sqlx::Error::Io(error.into())))??
-        .map(Json)
-        .ok_or(ErrorApi::NoEncontrado)
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        busqueda::abrir_fragmento(&contexto, &sesion, identificador(id)?)
+            .await?
+            .ok_or(ErrorApi::NoEncontrado)
+    };
+    sesion.leer(contexto, lectura).await
 }
 
 async fn ver_ficha(
@@ -237,13 +233,12 @@ async fn ver_ficha(
     sesion: EnTurno,
     id: Identificador,
 ) -> Result<Json<FichaNodo>, ErrorApi> {
-    let id = identificador(id)?;
-    // En su propia tarea, como al abrir un fragmento.
-    tokio::spawn(async move { grafo::ver_ficha(&contexto, &sesion, id).await })
-        .await
-        .map_err(|error| ErrorGrafo::Base(sqlx::Error::Io(error.into())))??
-        .map(Json)
-        .ok_or(ErrorApi::NoEncontrado)
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        grafo::ver_ficha(&contexto, &sesion, identificador(id)?)
+            .await?
+            .ok_or(ErrorApi::NoEncontrado)
+    };
+    sesion.leer(contexto, lectura).await
 }
 
 #[derive(Deserialize)]
@@ -257,13 +252,14 @@ async fn vecinos(
     id: Identificador,
     filtro: Result<Query<Filtro>, QueryRejection>,
 ) -> Result<Json<Vecinos>, ErrorApi> {
-    let id = identificador(id)?;
-    let Query(Filtro { tipo }) = filtro.map_err(|_| ErrorApi::MalEscrita)?;
-    tokio::spawn(async move { grafo::vecinos(&contexto, &sesion, id, tipo.as_deref()).await })
-        .await
-        .map_err(|error| ErrorGrafo::Base(sqlx::Error::Io(error.into())))??
-        .map(Json)
-        .ok_or(ErrorApi::NoEncontrado)
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        let id = identificador(id)?;
+        let Query(Filtro { tipo }) = filtro.map_err(|_| ErrorApi::MalEscrita)?;
+        grafo::vecinos(&contexto, &sesion, id, tipo.as_deref())
+            .await?
+            .ok_or(ErrorApi::NoEncontrado)
+    };
+    sesion.leer(contexto, lectura).await
 }
 
 /// Una ruta que recibe esto exige un token vigente y ocupa uno de los turnos de su sujeto hasta
@@ -272,6 +268,43 @@ async fn vecinos(
 pub struct EnTurno {
     sesion: Sesion,
     _turno: Turno,
+}
+
+impl EnTurno {
+    /// Por aquí pasa toda ruta que lee. Lo que tarda no debe decir si existe algo ajeno: ni la
+    /// respuesta ni los turnos de quien pide, que quedan libres hasta el siguiente paso. Va en
+    /// su propia tarea para que irse no cambie nada.
+    ///
+    /// El paso se cuenta desde que tiene todos sus turnos: si contara la espera por ellos, quien
+    /// pide elegiría dónde cae el borde.
+    async fn leer<T, F>(
+        self,
+        contexto: Contexto,
+        lectura: impl FnOnce(Contexto, Sesion) -> F,
+    ) -> Result<Json<T>, ErrorApi>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ErrorApi>> + Send + 'static,
+    {
+        let paso = contexto.paso;
+        let (lecturas, propios) = contexto.lecturas.con_propios_aparte();
+        let contexto = Contexto {
+            lecturas,
+            ..contexto
+        };
+        let lectura = lectura(contexto, self.sesion.clone());
+        tokio::spawn(async move {
+            let inicio = Instant::now();
+            let resultado = lectura.await;
+            hasta_el_paso(propios.desde().unwrap_or(inicio), paso).await;
+            propios.soltar();
+            drop(self);
+            resultado
+        })
+        .await
+        .map_err(|error| ErrorApi::base_caida("Una lectura", &sqlx::Error::Io(error.into())))?
+        .map(Json)
+    }
 }
 
 impl Deref for EnTurno {

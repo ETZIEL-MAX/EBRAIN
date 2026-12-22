@@ -1198,21 +1198,11 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
     ] {
         let inicio = Instant::now();
         let respuesta = async { (ana.get(&ruta).await.0, inicio.elapsed()) };
-        // Mientras espera ya soltó la única conexión y su turno.
+        // Mientras espera ya soltó la única conexión y los lugares que son de todos.
         let mientras = async {
             tokio::time::sleep(PASO / 2).await;
-            let lecturas = &ana.contexto.lecturas;
-            let _una = lecturas
-                .tomar(e.ana_ventas, Lectura::Busqueda)
-                .await
-                .unwrap();
-            let _dos = lecturas
-                .tomar(e.ana_ventas, Lectura::Busqueda)
-                .await
-                .unwrap();
-            let peticiones = (0..4).map(|_| ana.contexto.peticiones.tomar(e.ana_ventas));
-            let turnos = join_all(peticiones).await;
-            assert!(turnos.iter().all(Option::is_some));
+            let todas = (0..7).map(|_| ana.contexto.lecturas.tomar(Uuid::new_v4(), Lectura::Otra));
+            assert!(join_all(todas).await.iter().all(Option::is_some));
             drop(b.bases.leer_como(e.ana_ventas).await.unwrap());
             inicio.elapsed()
         };
@@ -1225,6 +1215,104 @@ async fn las_lecturas_responden_en_pasos_de_tiempo() {
 }
 
 const UN_MOMENTO: Duration = Duration::from_millis(400);
+
+/// Quien pide puede elegir cuánto espera por sus propios turnos. Si esa espera contara, también
+/// elegiría dónde cae el borde del paso, y podría medir el trabajo con tanta precisión como
+/// quisiera.
+#[tokio::test]
+async fn el_paso_no_cuenta_la_espera_por_un_turno_propio() {
+    const PASO: Duration = Duration::from_secs(2);
+    const ESPERA: Duration = Duration::from_millis(700);
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.paso = PASO;
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let Contexto {
+        peticiones,
+        lecturas,
+        ..
+    } = &ana.contexto;
+    let ruta = format!("/api/nodos/{}", e.nodo_comun);
+
+    let generales = join_all((0..4).map(|_| peticiones.tomar(e.ana_ventas))).await;
+    let del_grafo = join_all((0..2).map(|_| lecturas.tomar(e.ana_ventas, Lectura::Grafo))).await;
+    let inicio = Instant::now();
+    let soltar = async {
+        tokio::time::sleep(ESPERA).await;
+        drop(generales);
+        tokio::time::sleep(ESPERA).await;
+        drop(del_grafo);
+    };
+    let ((codigo, _), ()) = tokio::join!(ana.get(&ruta), soltar);
+    let tardo = inicio.elapsed();
+    assert_eq!(codigo, StatusCode::OK);
+    let esperado = ESPERA * 2 + PASO;
+    assert!(
+        (esperado..esperado + UN_MOMENTO).contains(&tardo),
+        "{tardo:?}"
+    );
+}
+
+/// Un turno propio que se soltara antes de la respuesta diría cuánto tardó de verdad.
+#[tokio::test]
+async fn los_turnos_de_quien_lee_duran_hasta_la_respuesta() {
+    const PASO: Duration = Duration::from_secs(2);
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.paso = PASO;
+    let [ana] = clientes(&mut b, [e.ana_ventas]).await;
+    let Contexto {
+        peticiones,
+        lecturas,
+        ..
+    } = &ana.contexto;
+    let nodo = format!("/api/nodos/{}", e.nodo_comun);
+
+    for (ruta, cuantas, tipo) in [
+        (
+            format!("/api/fragmentos/{}", e.cotizacion.fragmento),
+            4,
+            Lectura::Otra,
+        ),
+        ("/api/buscar?q=norte".to_owned(), 2, Lectura::Busqueda),
+        (nodo.clone(), 2, Lectura::Grafo),
+        (nodo + "/vecinos", 2, Lectura::Grafo),
+    ] {
+        for se_va in [false, true] {
+            let inicio = Instant::now();
+            let primeras = async {
+                let todas = join_all((0..cuantas).map(|_| ana.get(&ruta)));
+                if se_va {
+                    assert!(timeout(UN_MOMENTO, todas).await.is_err());
+                } else {
+                    let respuestas = todas.await;
+                    assert!(respuestas.iter().all(|r| r.0 == StatusCode::OK));
+                }
+            };
+            let siguiente = async {
+                tokio::time::sleep(PASO / 2).await;
+                // Los lugares de todos ya están libres; de los suyos, solo los que no usa.
+                let ajenos = (0..3).map(|_| lecturas.tomar(Uuid::new_v4(), tipo));
+                assert!(join_all(ajenos).await.iter().all(Option::is_some), "{ruta}");
+                let propios = (0..4).map(|_| timeout(UN_MOMENTO, peticiones.tomar(e.ana_ventas)));
+                let libres = join_all(propios).await.iter().flatten().flatten().count();
+                assert_eq!(libres, 4 - cuantas, "{ruta}, se va: {se_va}");
+                while match tipo {
+                    Lectura::Otra => peticiones.tomar(e.ana_ventas).await.is_none(),
+                    _ => lecturas.tomar(e.ana_ventas, tipo).await.is_none(),
+                } {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                inicio.elapsed()
+            };
+            let ((), entro) = tokio::join!(primeras, siguiente);
+            assert!(
+                (PASO..PASO + UN_MOMENTO).contains(&entro),
+                "{ruta}, se va: {se_va}: {entro:?}"
+            );
+        }
+    }
+}
 
 /// Con las búsquedas detenidas en la base.
 #[tokio::test]

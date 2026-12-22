@@ -9,12 +9,18 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 /// Entrega el resultado en el siguiente múltiplo de `paso` desde que empezó, haya encontrado
-/// algo o no. La lectura debe soltar lo que ocupa antes de terminar. Con cero no espera.
+/// algo o no. La lectura debe soltar antes la conexión y los lugares que son de todos; los de quien
+/// pregunta, hasta que esto termine. Con cero no espera.
 pub async fn a_paso<T>(paso: Duration, lectura: impl Future<Output = T>) -> T {
     let inicio = Instant::now();
     let resultado = lectura.await;
-    sleep_until(inicio + al_siguiente(inicio.elapsed(), paso)).await;
+    hasta_el_paso(inicio, paso).await;
     resultado
+}
+
+/// Espera al siguiente múltiplo de `paso` desde `inicio`.
+pub async fn hasta_el_paso(inicio: Instant, paso: Duration) {
+    sleep_until(inicio + al_siguiente(inicio.elapsed(), paso)).await;
 }
 
 /// Lo que falta para el siguiente múltiplo de `paso`.

@@ -5,7 +5,7 @@ mod comun;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use axum::http::{StatusCode, header};
+use axum::http::{Request, StatusCode, header};
 use cerebro::administracion::Administracion;
 use cerebro::busqueda::{buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
@@ -18,7 +18,7 @@ use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
     BasePrueba, Cliente, Empresa, base_de_prueba, clientes, contar_trabajo, dar_tokens,
-    fragmento_de, ia, persona, sesion,
+    fragmento_de, ia, leer, persona, sesion,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -995,6 +995,74 @@ async fn una_subida_en_curso_no_dice_lo_que_trae() {
     assert_eq!(cuantos(&b, "nodo_identificadores").await, 2);
 }
 
+/// Si otra subida tarda demasiado, se avisa en vez de esperar sin fin.
+#[tokio::test]
+async fn esperar_al_grafo_tiene_un_limite() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_varias_escrituras(&b).await;
+    let admin = Administracion::conectar(&b.config).await.unwrap();
+    let ana = Cliente {
+        contexto: c.clone(),
+        token: admin
+            .crear_token(e.ana_ventas, 1, true)
+            .await
+            .unwrap()
+            .texto,
+    };
+    let (documento, fragmento) = por_revisar(&b, e.beto_compras).await;
+    let mut en_curso = c.bases.escribir_como(e.beto_compras).await.unwrap();
+    // El límite es solo para esa espera: el resto de la subida sigue como estaba.
+    sqlx::query("SET LOCAL lock_timeout = '7s'")
+        .execute(&mut *en_curso)
+        .await
+        .unwrap();
+    guardar(&mut en_curso, documento, &un_nodo(fragmento))
+        .await
+        .unwrap();
+    let limite: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&mut *en_curso)
+        .await
+        .unwrap();
+    assert_eq!(limite, "7s");
+
+    let tablas = [
+        "documentos",
+        "versiones",
+        "fragmentos",
+        "nodos",
+        "menciones",
+    ];
+    let guardado = async || {
+        let mut filas = Vec::new();
+        for tabla in tablas {
+            filas.push(cuantos(&b, tabla).await);
+        }
+        filas
+    };
+    let antes = guardado().await;
+    let ruta = "/api/documentos?titulo=Nota";
+    let inicio = Instant::now();
+    let respuesta = ana
+        .enviar(Request::post(ruta), "[[dato:otro]]".into())
+        .await;
+    let tardo = inicio.elapsed();
+    let limite = Duration::from_secs(10)..Duration::from_secs(12);
+    assert!(limite.contains(&tardo), "{tardo:?}");
+    assert_eq!(respuesta.headers()[header::RETRY_AFTER], "5");
+    let lleno = (
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"Otra subida está tardando más de lo normal y la tuya no se guardó. Intenta de nuevo en unos segundos."}"#
+            .to_owned(),
+    );
+    assert_eq!(leer(respuesta).await, lleno);
+    assert_eq!(guardado().await, antes);
+
+    en_curso.commit().await.unwrap();
+    let (codigo, _) = ana.post(ruta, "[[dato:otro]]").await;
+    assert_eq!(codigo, StatusCode::CREATED);
+}
+
 /// Los cambios de estado y de área no se cruzan con el turno de las subidas.
 #[tokio::test]
 async fn las_acciones_no_esperan_a_una_subida() {
@@ -1331,24 +1399,73 @@ async fn subir_responde_en_pasos_de_tiempo() {
     subir("sin nodos", StatusCode::CREATED, 1).await;
     subir("[[dato:nuevo]]", StatusCode::OK, 1).await;
     subir("", StatusCode::UNPROCESSABLE_ENTITY, 1).await;
-    // Suelta su turno al terminar, sin esperar a responder.
-    let respuesta = async {
-        let codigo = ana.post("/api/documentos?titulo=Nota", "uno").await.0;
-        (codigo, Instant::now())
+}
+
+/// Un turno que se soltara antes de la respuesta diría cuánto tardó de verdad. El de todos
+/// también: una persona puede tener dos tokens.
+#[tokio::test]
+async fn el_turno_de_subir_dura_hasta_la_respuesta() {
+    const PASO: Duration = Duration::from_secs(2);
+    const POCO: Duration = Duration::from_millis(500);
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = Contexto {
+        paso: PASO,
+        ..b.contexto()
     };
-    let liberado = async {
-        let libre = async || ana.contexto.subidas.tomar(e.ana_ventas).await.is_some();
-        while libre().await {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        while !libre().await {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        Instant::now()
+    let admin = Administracion::conectar(&b.config).await.unwrap();
+    let mut clientes = Vec::new();
+    for sujeto in [e.ana_ventas, e.beto_compras] {
+        clientes.push(Cliente {
+            contexto: c.clone(),
+            token: admin.crear_token(sujeto, 1, true).await.unwrap().texto,
+        });
+    }
+    let [ana, beto] = &clientes[..] else {
+        unreachable!()
     };
-    let ((codigo, respondio), liberado) = tokio::join!(respuesta, liberado);
-    assert_eq!(codigo, StatusCode::CREATED);
-    assert!(liberado < respondio, "seguía ocupado al responder");
+    let ruta = "/api/documentos?titulo=Nota";
+
+    for se_va in [false, true] {
+        let inicio = Instant::now();
+        // La de Ana responde a los dos pasos, por su nodo; la de Beto, a uno.
+        let suben = async {
+            let ambas = async {
+                tokio::join!(
+                    ana.post(ruta, format!("[[dato:nuevo]] {se_va}")),
+                    beto.post(ruta, format!("sin nodos {se_va}"))
+                )
+            };
+            if se_va {
+                assert!(tokio::time::timeout(PASO / 2, ambas).await.is_err());
+            } else {
+                let (una, otra) = ambas.await;
+                assert_eq!([una.0, otra.0], [StatusCode::CREATED; 2]);
+            }
+        };
+        let entran = async {
+            tokio::time::sleep(PASO * 3 / 4).await;
+            let (codigo, _) = ana.post(ruta, "").await;
+            assert_eq!(codigo, StatusCode::TOO_MANY_REQUESTS, "se va: {se_va}");
+            let cuando = async |sujeto| {
+                while c.subidas.tomar(sujeto).await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                inicio.elapsed()
+            };
+            let de_todos = cuando(e.luis_ventas).await;
+            (de_todos, cuando(e.ana_ventas).await)
+        };
+        let ((), (de_todos, de_ana)) = tokio::join!(suben, entran);
+        // Si el disco se detiene pueden ser más pasos, pero siempre completos.
+        for (libre, pasos) in [(de_todos, 1), (de_ana, 2)] {
+            let en_el_borde = libre.as_millis() % PASO.as_millis() < POCO.as_millis();
+            assert!(
+                libre >= PASO * pasos && en_el_borde,
+                "se va: {se_va}: {libre:?}"
+            );
+        }
+    }
 }
 
 /// Crear muchos nodos tarda más que usar los que otra área ya tenía. Lo que se espera completa

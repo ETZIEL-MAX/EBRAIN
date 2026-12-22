@@ -16,6 +16,7 @@ use sqlx::query::QueryScalar;
 use sqlx::{PgConnection, Postgres};
 use uuid::Uuid;
 
+use crate::busqueda::tiene_codigo;
 use crate::contexto::Contexto;
 use crate::fragmentar::{Fragmento, fragmentar};
 use crate::grafo::{Extraccion, extraer_todo};
@@ -66,6 +67,8 @@ pub enum ErrorSubida {
     Vacio,
     DemasiadoGrande,
     NoEsTexto,
+    /// Otra subida lleva demasiado tiempo guardando en el grafo.
+    GrafoOcupado,
     Archivo(io::Error),
     Base(sqlx::Error),
 }
@@ -78,7 +81,12 @@ impl From<ErrorSesion> for ErrorSubida {
 
 impl From<sqlx::Error> for ErrorSubida {
     fn from(error: sqlx::Error) -> Self {
-        Self::Base(error)
+        // `lock_not_available`: solo `guardar_extraccion` pone un límite.
+        if tiene_codigo(&error, "55P03") {
+            Self::GrafoOcupado
+        } else {
+            Self::Base(error)
+        }
     }
 }
 

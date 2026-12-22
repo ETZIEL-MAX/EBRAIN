@@ -32,6 +32,8 @@ pub enum ErrorApi {
     MuchasPeticiones,
     /// Ya hay tantas subidas como se pueden atender.
     MuchasSubidas,
+    /// Se esperó a otra subida y no terminó a tiempo.
+    SubidaEnEspera,
     /// Ese token, o todos juntos, ya tienen tantas búsquedas como se pueden atender.
     MuchasBusquedas,
     /// Lo mismo con las demás lecturas.
@@ -76,6 +78,7 @@ impl From<ErrorSubida> for ErrorApi {
             }
             ErrorSubida::Vacio => Self::NoValido("El archivo está vacío."),
             ErrorSubida::DemasiadoGrande => Self::DemasiadoGrande,
+            ErrorSubida::GrafoOcupado => Self::SubidaEnEspera,
             ErrorSubida::Archivo(causa) => {
                 eprintln!("No se pudo guardar un original: {causa}");
                 Self::DiscoCaido
@@ -186,6 +189,15 @@ impl IntoResponse for ErrorApi {
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "5")],
                 cuerpo("Hay demasiadas subidas a la vez. Intenta de nuevo en unos segundos."),
+            )
+                .into_response(),
+            Self::SubidaEnEspera => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "5")],
+                cuerpo(
+                    "Otra subida está tardando más de lo normal y la tuya no se guardó. Intenta de \
+                     nuevo en unos segundos.",
+                ),
             )
                 .into_response(),
             Self::MuchasBusquedas => (

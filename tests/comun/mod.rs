@@ -569,7 +569,7 @@ impl Cliente {
         self.enviar(Request::get(ruta), Body::empty()).await
     }
 
-    async fn enviar(&self, peticion: Builder, cuerpo: Body) -> Response {
+    pub async fn enviar(&self, peticion: Builder, cuerpo: Body) -> Response {
         let peticion = peticion
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .body(cuerpo)
@@ -589,7 +589,7 @@ impl Cliente {
     }
 }
 
-async fn leer(respuesta: Response) -> (StatusCode, String) {
+pub async fn leer(respuesta: Response) -> (StatusCode, String) {
     let codigo = respuesta.status();
     let cuerpo = to_bytes(respuesta.into_body(), 64 * 1024).await.unwrap();
     (codigo, String::from_utf8(cuerpo.to_vec()).unwrap())

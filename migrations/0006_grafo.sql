@@ -28,6 +28,7 @@ CREATE INDEX ON versiones (documento_id) WHERE NOT vigente;
 -- otra está creando, y esa espera diría qué está subiendo otra área en ese momento. Con él,
 -- solo dice que alguien está subiendo algo. Es lo primero que se pide y quien lo tiene solo
 -- bloquea su propio documento; las demás acciones nunca lo piden, así que no pueden cruzarse.
+-- Quien espera más de 10 segundos recibe `lock_not_available` y no se guarda nada de su subida.
 CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
@@ -36,8 +37,12 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS v
         origenes uuid[];
         destinos uuid[];
         tipos text[];
+        limite_anterior text := current_setting('lock_timeout');
     BEGIN
+        -- El límite es solo para este turno.
+        PERFORM set_config('lock_timeout', '10s', true);
         PERFORM pg_advisory_xact_lock(x'CE4EB4000003'::bigint);
+        PERFORM set_config('lock_timeout', limite_anterior, true);
         PERFORM FROM documentos
         WHERE id = documento AND estado = 'por_revisar' AND subido_por = sujeto_actual()
         FOR SHARE;

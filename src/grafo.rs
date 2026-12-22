@@ -186,8 +186,8 @@ fn rfcs(texto: &[char]) -> impl Iterator<Item = String> {
 
 /// El RFC que empieza ahí: tres o cuatro letras, una fecha y tres de homoclave, donde el último
 /// siempre es un número o una A. Entre las partes puede haber guiones o espacios. Con solo
-/// espacios, además debe ir en mayúsculas y con una letra en la homoclave: «por 251201 100» son
-/// palabras y números.
+/// espacios, además debe ir en mayúsculas y con el dígito verificador correcto: «por 251201 100»
+/// son palabras y números.
 fn rfc_en(texto: &[char], inicio: usize) -> Option<String> {
     let es_letra = |c: &char| c.is_ascii_alphabetic() || matches!(c, 'ñ' | 'Ñ' | '&');
     // Pegado a otra cosa es parte de una palabra, una clave más larga o un correo.
@@ -219,13 +219,23 @@ fn rfc_en(texto: &[char], inicio: usize) -> Option<String> {
         && matches!(homoclave[2], '0'..='9' | 'a' | 'A')
         && !texto.get(clave + 3).is_some_and(pegado);
     let letras = &texto[inicio..fin_letras];
+    let rfc = [letras, digitos, homoclave].concat();
     let seguro = !(con_espacio || con_otro_espacio)
-        || homoclave.iter().any(char::is_ascii_alphabetic)
-            && !letras.iter().chain(homoclave).any(|c| c.is_lowercase());
-    (bien && seguro).then(|| {
-        let partes = [letras, digitos, homoclave].concat();
-        partes.iter().flat_map(|c| c.to_uppercase()).collect()
-    })
+        || !rfc.iter().any(|c| c.is_lowercase()) && digito_verificador(&rfc) == rfc.last().copied();
+    (bien && seguro).then(|| rfc.iter().flat_map(|c| c.to_uppercase()).collect())
+}
+
+/// El último carácter que debe tener ese RFC en mayúsculas, según el instructivo del SAT: cada
+/// uno de los anteriores vale su lugar en la tabla por un peso, de 13 a 2, y el dígito completa
+/// un múltiplo de 11. Los de empresa llevan un espacio antes.
+fn digito_verificador(rfc: &[char]) -> Option<char> {
+    const TABLA: &str = "0123456789ABCDEFGHIJKLMN&OPQRSTUVWXYZ Ñ";
+    let (_, anteriores) = rfc.split_last()?;
+    let mut suma = 0;
+    for (c, peso) in anteriores.iter().rev().chain(&[' ']).zip(2..=13) {
+        suma += TABLA.chars().position(|t| t == *c)? * peso;
+    }
+    TABLA.chars().nth((11 - suma % 11) % 11)
 }
 
 /// Año, mes y día, de dos cifras cada uno. No se sabe el siglo.
@@ -723,7 +733,16 @@ mod tests {
             "Son 010203 101 facturas",
             "Folio con 250630 12a entrega",
             "Lote tipo 240229 001",
+            "Pago DEL 251201 12A entrega",
+            "PAGO DEL 251201 200 PESOS",
             "PEDIDO POR 251201 100 PIEZAS",
+            "SON 010203 101 FACTURAS",
+            "LOTE TIPO 240229 001",
+            // De prueba, con el dígito cambiado o en minúsculas.
+            "EKU 900317 3C8",
+            "eku 900317 3c9",
+            "Eku 900317 3C9",
+            "EKU 900317 3c9",
             "Entra a las 251201 900, sale 251202 180",
             "ABC\u{a0}010101\u{a0}111",
             "por 251201-100 piezas",
@@ -735,6 +754,33 @@ mod tests {
             "ABC٠١٠١٠١AB1",
         ] {
             assert_eq!(valores("rfc", texto), [""; 0], "{texto}");
+        }
+    }
+
+    /// Los de prueba que publica el SAT, de empresas y personas inventadas, y el ejemplo de su
+    /// instructivo. Con espacios solo cuentan si el dígito verificador es correcto.
+    #[test]
+    fn con_espacios_se_comprueba_el_digito() {
+        for (separado, junto) in [
+            ("EKU 900317 3C9", "EKU9003173C9"),
+            ("GODE 561231 GR8", "GODE561231GR8"),
+            ("CACX 760510 1P8", "CACX7605101P8"),
+            // Sin letras en la homoclave.
+            ("H&E 951128 469", "H&E951128469"),
+            ("GODE 561231 118", "GODE561231118"),
+            ("IAÑL\u{a0}750210\u{a0}963", "IAÑL750210963"),
+            // Terminan en A o en 0.
+            ("L&O 950913 MSA", "L&O950913MSA"),
+            ("JES 900109 Q90", "JES900109Q90"),
+            ("OÑO 120726 RX3", "OÑO120726RX3"),
+            ("ZUÑ 920208-KL4", "ZUÑ920208KL4"),
+            ("XIA190128 J61", "XIA190128J61"),
+        ] {
+            assert_eq!(valores("rfc", separado), [junto], "{separado}");
+        }
+        // Juntos o con guiones no se comprueba: así nadie escribe otra cosa.
+        for texto in ["EKU9003173C8", "eku-900317-3c8"] {
+            assert_eq!(valores("rfc", texto), ["EKU9003173C8"], "{texto}");
         }
     }
 

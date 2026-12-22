@@ -2,7 +2,7 @@
 //! las ocupan durante segundos: sin límite, una sola persona dejaría sin servicio a los demás.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -51,6 +51,13 @@ impl Turnos {
     }
 
     async fn tomar_antes(&self, sujeto: Uuid, limite: Instant) -> Option<Turno> {
+        Some(Turno {
+            _suyo: self.el_suyo(sujeto, limite).await?,
+            _de_todos: self.el_de_todos(limite).await?,
+        })
+    }
+
+    async fn el_suyo(&self, sujeto: Uuid, limite: Instant) -> Option<OwnedSemaphorePermit> {
         let fila = self
             .filas
             .lock()
@@ -58,15 +65,15 @@ impl Turnos {
             .entry(sujeto)
             .or_insert_with(|| Fila::nueva(self.por_sujeto))
             .clone();
-        let suyo = fila.entrar(limite).await?;
-        let de_todos = match &self.todos {
-            Some(fila) => Some(fila.entrar(limite).await?),
-            None => None,
-        };
-        Some(Turno {
-            _suyo: suyo,
-            _de_todos: de_todos,
-        })
+        fila.entrar(limite).await
+    }
+
+    /// `Some(None)` si no hay límite para todos juntos.
+    async fn el_de_todos(&self, limite: Instant) -> Option<Option<OwnedSemaphorePermit>> {
+        match &self.todos {
+            Some(fila) => fila.entrar(limite).await.map(Some),
+            None => Some(None),
+        }
     }
 }
 
@@ -120,6 +127,32 @@ pub struct Lecturas {
     busquedas: Turnos,
     grafo: Turnos,
     todas: Fila,
+    propios: Option<Propios>,
+}
+
+/// Lugares que solo cuentan para un sujeto. Quien los tiene puede notar cuándo se desocupan, así
+/// que duran hasta que recibe la respuesta: si no, le dirían cuánto tardó de verdad. Los de
+/// todos y la conexión sí se sueltan al terminar el trabajo, para no detener a los demás.
+#[derive(Clone, Default)]
+pub struct Propios(Arc<Mutex<Vec<(OwnedSemaphorePermit, Instant)>>>);
+
+impl Propios {
+    fn lista(&self) -> MutexGuard<'_, Vec<(OwnedSemaphorePermit, Instant)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn guardar(&self, lugar: OwnedSemaphorePermit) {
+        self.lista().push((lugar, Instant::now()));
+    }
+
+    /// Cuándo obtuvo el último, si tomó alguno.
+    pub fn desde(&self) -> Option<Instant> {
+        self.lista().last().map(|(_, desde)| *desde)
+    }
+
+    pub fn soltar(self) {
+        self.lista().clear();
+    }
 }
 
 impl Lecturas {
@@ -131,19 +164,40 @@ impl Lecturas {
             busquedas: Turnos::por_sujeto(cupo(2, 0)).en_total(cupo(3, 16)),
             grafo: Turnos::por_sujeto(cupo(2, 2)).en_total(cupo(3, 16)),
             todas: Fila::nueva(cupo(7, 64)),
+            propios: None,
         }
+    }
+
+    /// Las mismas filas, pero los lugares del sujeto quedan ocupados hasta que se sueltan aparte.
+    pub fn con_propios_aparte(&self) -> (Self, Propios) {
+        let propios = Propios::default();
+        let lecturas = Self {
+            propios: Some(propios.clone()),
+            ..self.clone()
+        };
+        (lecturas, propios)
     }
 
     /// Como `Turnos::tomar`.
     pub async fn tomar(&self, sujeto: Uuid, lectura: Lectura) -> Option<TurnoDeLectura> {
         let limite = Instant::now() + ESPERA;
         let de_su_tipo = match lectura {
-            Lectura::Busqueda => Some(self.busquedas.tomar_antes(sujeto, limite).await?),
-            Lectura::Grafo => Some(self.grafo.tomar_antes(sujeto, limite).await?),
+            Lectura::Busqueda => Some(&self.busquedas),
+            Lectura::Grafo => Some(&self.grafo),
             Lectura::Otra => None,
         };
+        let (mut suyo, mut de_tipo) = (None, None);
+        if let Some(turnos) = de_su_tipo {
+            let lugar = turnos.el_suyo(sujeto, limite).await?;
+            match &self.propios {
+                Some(propios) => propios.guardar(lugar),
+                None => suyo = Some(lugar),
+            }
+            de_tipo = turnos.el_de_todos(limite).await?;
+        }
         Some(TurnoDeLectura {
-            _de_su_tipo: de_su_tipo,
+            _suyo: suyo,
+            _de_tipo: de_tipo,
             _de_todas: self.todas.entrar(limite).await?,
         })
     }
@@ -151,7 +205,8 @@ impl Lecturas {
 
 /// Lo exige `Bases::leer_sesion`, y solo lo da `Lecturas`.
 pub struct TurnoDeLectura {
-    _de_su_tipo: Option<Turno>,
+    _suyo: Option<OwnedSemaphorePermit>,
+    _de_tipo: Option<OwnedSemaphorePermit>,
     _de_todas: OwnedSemaphorePermit,
 }
 
