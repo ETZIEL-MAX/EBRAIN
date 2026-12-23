@@ -9,12 +9,40 @@ ALTER TABLE menciones
     DROP CONSTRAINT menciones_pkey,
     ADD PRIMARY KEY (documento_id, nodo_id, fragmento_id, nombre_visto);
 
--- Con la conexión incluida no hace falta leer la tabla.
+-- Igual: se llega a una prueba por su fragmento, y con la conexión incluida no hace falta leer la
+-- tabla. Además, las pruebas de una nota quedan juntas y guardarlas toca pocas páginas.
 DROP INDEX pruebas_fragmento_id_idx;
-CREATE INDEX ON pruebas (fragmento_id, conexion_id);
+ALTER TABLE pruebas
+    DROP CONSTRAINT pruebas_pkey,
+    ADD PRIMARY KEY (fragmento_id, conexion_id, metodo, documento_id);
+
+-- Al buscar un fragmento con su documento o una conexión con sus tres datos, PostgreSQL podía
+-- elegir un índice de una sola parte y recorrer lo demás: todos los fragmentos de un documento
+-- largo, o todas las conexiones de un nodo popular, también las ajenas. Así, cualquiera que elija
+-- llega directo. Nada busca conexiones por su destino.
+DROP INDEX fragmentos_documento_id_idx;
+CREATE INDEX ON fragmentos (documento_id, id);
+DROP INDEX conexiones_destino_idx;
 
 -- Casi ningún documento tiene versiones anteriores. Con esto se sabe rápido cuáles sí.
 CREATE INDEX ON versiones (documento_id) WHERE NOT vigente;
+
+-- Lo mismo que en 0004, pero sin reunir todo lo visible para saber que alguien ve lo que acaba de
+-- subir. Se publica con el turno del grafo, y con 100,000 documentos visibles eso ocupaba medio
+-- segundo. Una IA externa sigue por el camino largo, que revisa además las áreas del documento.
+CREATE OR REPLACE FUNCTION puedo_ver(doc uuid) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+        SELECT CASE
+            WHEN soy_dueno() THEN true
+            WHEN EXISTS (
+                SELECT FROM documentos d JOIN sujetos s ON s.id = d.subido_por
+                WHERE d.id = doc AND d.estado = 'por_revisar'
+                  AND d.subido_por = sujeto_actual() AND NOT s.externo
+            ) THEN true
+            ELSE doc IN (SELECT docs_visibles())
+        END
+    $$;
 
 -- Guardar
 
@@ -26,24 +54,93 @@ CREATE INDEX ON versiones (documento_id) WHERE NOT vigente;
 --
 -- Guarda una subida a la vez. Sin ese turno, PostgreSQL hace esperar a la que trae un nodo que
 -- otra está creando, y esa espera diría qué está subiendo otra área en ese momento. Con él,
--- solo dice que alguien está subiendo algo. Es lo primero que se pide y quien lo tiene solo
--- bloquea su propio documento; las demás acciones nunca lo piden, así que no pueden cruzarse.
+-- solo dice que alguien está subiendo algo. Antes de pedirlo no se bloquea nada, y quien lo tiene
+-- solo bloquea su propio documento; las demás acciones nunca lo piden, así que no pueden cruzarse.
 -- Quien espera más de 10 segundos recibe `lock_not_available` y no se guarda nada de su subida.
 --
 -- Devuelve los segundos que lleva con el turno. Crear nodos tarda más que usarlos, así que quien
 -- llama debe completar el tiempo antes de confirmar la transacción: al confirmarla se ve la nota
 -- y se suelta el turno.
+--
+-- Ese tiempo solo alcanza si el trabajo depende de la nota y no de cuánto hay en el grafo. Por
+-- eso cada nodo y cada conexión se busca por separado, con su identificador completo: LATERAL con
+-- OFFSET 0 no deja que PostgreSQL junte las búsquedas en un recorrido de toda la tabla, sin
+-- importar qué estadísticas tenga ni cuándo preparó el plan. Lo que se fija abajo no puede hacer
+-- más lento nada de aquí: sin recorridos completos queda el único índice que sirve, que llega
+-- directo a la fila; con pocas filas por orden, compilar (JIT) tarda más que hacerlas; y como
+-- solo hay una forma de hacer cada orden, basta un plan para todas las notas.
 CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS double precision
-    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = public, pg_temp
+    SET plan_cache_mode = force_generic_plan
+    SET enable_seqscan = off
+    SET jit = off
+    SET work_mem = '32MB'
     AS $$
     DECLARE
-        fragmentos uuid[];
-        origenes uuid[];
-        destinos uuid[];
+        -- Los nodos distintos, en orden. Lo demás se refiere a ellos por su lugar, desde 1.
+        clases text[];
+        valores text[];
+        mencionados integer[];
+        mencionados_en uuid[];
+        nombres text[];
+        -- Las conexiones distintas, y qué fragmento prueba cada una.
+        origenes integer[];
+        destinos integer[];
         tipos text[];
+        probadas integer[];
+        probadas_en uuid[];
+        nodos_id uuid[];
+        conexiones_id uuid[];
         limite_anterior text := current_setting('lock_timeout');
         inicio timestamptz;
     BEGIN
+        -- Leer lo que llega no necesita el turno.
+        WITH partes AS MATERIALIZED (
+            SELECT parte, (e ->> 'fragmento')::uuid AS fragmento, e -> 'nodos' AS nodos,
+                   e -> 'conexiones' AS conexiones
+            FROM jsonb_array_elements(extracciones) WITH ORDINALITY x (e, parte)
+        ),
+        menciones AS MATERIALIZED (
+            SELECT parte, lugar - 1 AS lugar, fragmento, n ->> 'clase' AS clase,
+                   n ->> 'valor' AS valor, n ->> 'nombre' AS nombre,
+                   dense_rank() OVER (ORDER BY n ->> 'clase', n ->> 'valor')::integer AS nodo
+            FROM partes
+            CROSS JOIN LATERAL jsonb_array_elements(nodos) WITH ORDINALITY x (n, lugar)
+        ),
+        distintos AS (
+            SELECT DISTINCT ON (nodo) nodo, clase, valor FROM menciones ORDER BY nodo
+        ),
+        pruebas AS MATERIALIZED (
+            -- Un lugar que no está en la lista queda en NULL, que la tabla no admite.
+            SELECT p.fragmento, o.nodo AS origen, d.nodo AS destino, p.tipo,
+                   dense_rank() OVER (ORDER BY o.nodo, d.nodo, p.tipo)::integer AS conexion
+            FROM (
+                SELECT parte, fragmento, (c ->> 'origen')::integer AS origen,
+                       (c ->> 'destino')::integer AS destino, c ->> 'tipo' AS tipo
+                FROM partes CROSS JOIN LATERAL jsonb_array_elements(conexiones) c
+            ) p
+            LEFT JOIN menciones o ON o.parte = p.parte AND o.lugar = p.origen
+            LEFT JOIN menciones d ON d.parte = p.parte AND d.lugar = p.destino
+        ),
+        distintas AS (
+            SELECT DISTINCT ON (conexion) conexion, origen, destino, tipo
+            FROM pruebas ORDER BY conexion
+        )
+        SELECT n.clases, n.valores, m.nodos, m.fragmentos, m.nombres,
+               c.origenes, c.destinos, c.tipos, p.conexiones, p.fragmentos
+        INTO clases, valores, mencionados, mencionados_en, nombres,
+             origenes, destinos, tipos, probadas, probadas_en
+        FROM (SELECT array_agg(clase ORDER BY nodo) AS clases,
+                     array_agg(valor ORDER BY nodo) AS valores FROM distintos) n,
+             (SELECT array_agg(nodo) AS nodos, array_agg(fragmento) AS fragmentos,
+                     array_agg(nombre) AS nombres FROM menciones) m,
+             (SELECT array_agg(origen ORDER BY conexion) AS origenes,
+                     array_agg(destino ORDER BY conexion) AS destinos,
+                     array_agg(tipo ORDER BY conexion) AS tipos FROM distintas) c,
+             (SELECT array_agg(conexion) AS conexiones,
+                     array_agg(fragmento) AS fragmentos FROM pruebas) p;
+
         -- El límite es solo para este turno.
         PERFORM set_config('lock_timeout', '10s', true);
         PERFORM pg_advisory_xact_lock(x'CE4EB4000003'::bigint);
@@ -56,15 +153,6 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS d
             RAISE insufficient_privilege
                 USING MESSAGE = 'solo se agrega a un documento propio por revisar';
         END IF;
-        IF EXISTS (
-            SELECT FROM jsonb_array_elements(extracciones) e
-            WHERE NOT EXISTS (
-                SELECT FROM fragmentos f
-                WHERE f.id = (e ->> 'fragmento')::uuid AND f.documento_id = documento
-            )
-        ) THEN
-            RAISE insufficient_privilege USING MESSAGE = 'el fragmento no es de ese documento';
-        END IF;
 
         -- El identificador va antes que su nodo para no crear nodos de más si otra subida gana.
         -- La referencia se comprueba al final de la orden.
@@ -72,12 +160,7 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS d
         WITH nuevos AS (
             INSERT INTO nodo_identificadores (nodo_id, clase, valor)
                 SELECT gen_random_uuid(), p.clase, p.valor
-                FROM (
-                    SELECT DISTINCT n ->> 'clase' AS clase, n ->> 'valor' AS valor
-                    FROM jsonb_array_elements(extracciones) e
-                    CROSS JOIN LATERAL jsonb_array_elements(e -> 'nodos') n
-                ) p
-                ORDER BY p.clase, p.valor
+                FROM unnest(clases, valores) p (clase, valor)
                 ON CONFLICT DO NOTHING
                 RETURNING nodo_id, clase, valor
         )
@@ -90,40 +173,43 @@ CREATE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb) RETURNS d
                     THEN substring(valor FROM '^(entidad|producto|empleado|proyecto|dato):.')
             END
             FROM nuevos;
+        nodos_id := ARRAY(
+            SELECT i.nodo_id
+            FROM unnest(clases, valores) WITH ORDINALITY p (clase, valor, lugar)
+            CROSS JOIN LATERAL (
+                SELECT nodo_id FROM nodo_identificadores
+                WHERE clase = p.clase AND valor = p.valor
+                OFFSET 0
+            ) i
+            ORDER BY p.lugar
+        );
 
+        -- La referencia comprueba también que el fragmento sea de ese documento.
         INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
-            SELECT i.nodo_id, (e ->> 'fragmento')::uuid, documento, n ->> 'nombre'
-            FROM jsonb_array_elements(extracciones) e
-            CROSS JOIN LATERAL jsonb_array_elements(e -> 'nodos') n
-            JOIN nodo_identificadores i ON i.clase = n ->> 'clase' AND i.valor = n ->> 'valor'
+            SELECT nodos_id[p.nodo], p.fragmento, documento, p.nombre
+            FROM unnest(mencionados, mencionados_en, nombres) p (nodo, fragmento, nombre)
             ON CONFLICT DO NOTHING;
 
-        SELECT array_agg((e ->> 'fragmento')::uuid), array_agg(o.nodo_id), array_agg(d.nodo_id),
-               array_agg(c ->> 'tipo')
-        INTO fragmentos, origenes, destinos, tipos
-        FROM jsonb_array_elements(extracciones) e
-        CROSS JOIN LATERAL jsonb_array_elements(e -> 'conexiones') c
-        -- Un lugar que no está en la lista queda en NULL, que la tabla no admite.
-        CROSS JOIN LATERAL (
-            SELECT e -> 'nodos' -> (c ->> 'origen')::integer AS origen,
-                   e -> 'nodos' -> (c ->> 'destino')::integer AS destino
-        ) n
-        LEFT JOIN nodo_identificadores o
-            ON o.clase = n.origen ->> 'clase' AND o.valor = n.origen ->> 'valor'
-        LEFT JOIN nodo_identificadores d
-            ON d.clase = n.destino ->> 'clase' AND d.valor = n.destino ->> 'valor';
-
+        -- El identificador desempata el orden de los vecinos: si no fuera todo al azar, ese orden
+        -- diría cuáles ya había conectado otra área.
         INSERT INTO conexiones (id, origen, destino, tipo)
-            SELECT gen_random_uuid(), p.origen, p.destino, p.tipo
-            FROM (
-                SELECT DISTINCT * FROM unnest(origenes, destinos, tipos) c (origen, destino, tipo)
-            ) p
-            ORDER BY p.origen, p.destino, p.tipo
+            SELECT gen_random_uuid(), nodos_id[p.origen], nodos_id[p.destino], p.tipo
+            FROM unnest(origenes, destinos, tipos) p (origen, destino, tipo)
             ON CONFLICT DO NOTHING;
+        conexiones_id := ARRAY(
+            SELECT c.id
+            FROM unnest(origenes, destinos, tipos) WITH ORDINALITY p (origen, destino, tipo, lugar)
+            CROSS JOIN LATERAL (
+                SELECT id FROM conexiones
+                WHERE origen = nodos_id[p.origen] AND destino = nodos_id[p.destino]
+                  AND tipo = p.tipo
+                OFFSET 0
+            ) c
+            ORDER BY p.lugar
+        );
         INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
-            SELECT c.id, p.fragmento, documento, 'regla'
-            FROM unnest(fragmentos, origenes, destinos, tipos) p (fragmento, origen, destino, tipo)
-            JOIN conexiones c USING (origen, destino, tipo)
+            SELECT conexiones_id[p.conexion], p.fragmento, documento, 'regla'
+            FROM unnest(probadas, probadas_en) p (conexion, fragmento)
             ON CONFLICT DO NOTHING;
         RETURN extract(epoch FROM clock_timestamp() - inicio);
     END

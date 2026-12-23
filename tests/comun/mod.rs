@@ -83,7 +83,9 @@ pub async fn base_de_prueba() -> BasePrueba {
         .max_connections(config.conexiones_por_reserva)
         .after_connect(|conexion, _| {
             Box::pin(async move {
-                sqlx::query("SET ROLE cerebro_propietario")
+                // Lo que se siembra no se cuenta: PostgreSQL lo entregaría segundos después, a
+                // media medición de `contar_trabajo`.
+                sqlx::raw_sql("SET track_counts = off; SET ROLE cerebro_propietario")
                     .execute(conexion)
                     .await?;
                 Ok(())
@@ -509,19 +511,19 @@ pub async fn fragmento_de(b: &BasePrueba, documento: Uuid, orden: i32) -> Uuid {
 /// Lo que hizo la base en cada índice y en cada tabla: recorridos, filas y bloques leídos.
 pub type Trabajo = BTreeMap<String, (i64, i64, i64)>;
 
-/// El contexto debe tener una sola conexión de lectura.
+/// Lo que se hace en esa reserva, que debe tener una sola conexión.
 pub async fn contar_trabajo(
     admin: &mut PgConnection,
-    c: &Contexto,
-    lectura: impl Future<Output = ()>,
+    reserva: &PgPool,
+    trabajo: impl Future<Output = ()>,
 ) -> Trabajo {
-    entregar_cuentas(c).await;
+    entregar_cuentas(reserva).await;
     sqlx::query("SELECT pg_stat_reset()")
         .execute(&mut *admin)
         .await
         .unwrap();
-    lectura.await;
-    entregar_cuentas(c).await;
+    trabajo.await;
+    entregar_cuentas(reserva).await;
     let filas: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT * FROM (
              SELECT i.indexrelname::text, i.idx_scan AS recorridos, i.idx_tup_read,
@@ -543,9 +545,9 @@ pub async fn contar_trabajo(
 }
 
 /// PostgreSQL guarda aparte lo contado hasta que la conexión lo entrega.
-async fn entregar_cuentas(c: &Contexto) {
+async fn entregar_cuentas(reserva: &PgPool) {
     sqlx::query("SELECT pg_stat_force_next_flush()")
-        .execute(&c.bases.lector)
+        .execute(reserva)
         .await
         .unwrap();
 }

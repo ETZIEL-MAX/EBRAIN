@@ -48,13 +48,15 @@ pub struct Subida {
     pub aviso: Option<&'static str>,
 }
 
-/// Lo que dura guardar en el grafo con un paso de 100 ms, en microsegundos. Es más del doble de
-/// lo que suele tardar de verdad: 2,000 nodos, unos 140 ms si ya existían y 200 si son nuevos.
-/// Las menciones se crean siempre, y son lo que más tarda en una lista larga.
+/// Lo que dura guardar en el grafo con un paso de 100 ms, en microsegundos. Con un millón de nodos
+/// es entre cinco y once veces lo que suele tardar: 2,000 nodos, unos 110 ms si ya existían y 140
+/// si son nuevos; conectados en cadena, 210 y 380. El margen es para cuando el disco va lento:
+/// pasarse, que duplica la espera, le toca más a lo nuevo. Repetir una mención cuesta lo mismo
+/// exista o no el nodo, así que lleva menos margen.
 const POR_NOTA: usize = 20_000;
-const POR_NODO: usize = 250;
-const POR_MENCION: usize = 30;
-const POR_CONEXION: usize = 40;
+const POR_NODO: usize = 550;
+const POR_MENCION: usize = 60;
+const POR_CONEXION: usize = 300;
 
 const NO_CUPO_TODO: &str = "La nota menciona demasiadas cosas: algunas no se conectaron.";
 
@@ -191,7 +193,9 @@ pub async fn subir_texto(
     })
 }
 
-fn tiempo_en_el_grafo(paso: Duration, extracciones: &[Extraccion]) -> Duration {
+/// Lo que dura guardar eso en el grafo, con cualquier grafo. `guardar_extraccion` trabaja según
+/// lo que trae la nota y no según lo que ya hay.
+pub fn tiempo_en_el_grafo(paso: Duration, extracciones: &[Extraccion]) -> Duration {
     let menciones = || extracciones.iter().flat_map(|e| &e.nodos);
     let nodos: HashSet<_> = menciones().map(|nodo| &nodo.identificador).collect();
     let conexiones: usize = extracciones.iter().map(|e| e.conexiones.len()).sum();
@@ -478,14 +482,23 @@ mod tests {
                 .map(|i| format!("[[dato:n{i}]] "))
                 .collect()
         };
-        assert_eq!(ms(&["[[dato:uno]]".to_owned()]), 20.28);
-        assert_eq!(ms(&["[[dato:uno|es|dato:dos]]".to_owned()]), 20.6);
+        assert_eq!(ms(&["[[dato:uno]]".to_owned()]), 20.61);
+        assert_eq!(ms(&["[[dato:uno|es|dato:dos]]".to_owned()]), 21.52);
         let distintos: Vec<String> = (0..40).map(|i| parte(i * 50)).collect();
-        assert_eq!(ms(&distintos[..10]), 160.0);
-        assert_eq!(ms(&distintos[..20]), 300.0);
-        assert_eq!(ms(&distintos), 580.0);
+        assert_eq!(ms(&distintos[..10]), 325.0);
+        assert_eq!(ms(&distintos[..20]), 630.0);
+        assert_eq!(ms(&distintos), 1240.0);
         // Repetir los mismos 50 nodos 20,000 veces no es traer 20,000 nodos.
-        assert_eq!(ms(&vec![parte(0); 400]), 632.5);
+        assert_eq!(ms(&vec![parte(0); 400]), 1247.5);
+        // Una lista de 2,000 con cada uno conectado al siguiente no debe pasar de 2 segundos.
+        let cadena: Vec<String> = (0..50)
+            .map(|i| {
+                let enlaces =
+                    (i * 40..(i + 1) * 40).map(|j| format!("[[dato:{j}|es|dato:{}]]", j + 1));
+                enlaces.collect()
+            })
+            .collect();
+        assert_eq!(ms(&cadena[..49]), 1807.09);
         // Sin paso, como en casi todas las pruebas, no se espera.
         let (extracciones, _) = extraer_todo(["[[dato:uno]]"]);
         assert!(tiempo_en_el_grafo(Duration::ZERO, &extracciones).is_zero());

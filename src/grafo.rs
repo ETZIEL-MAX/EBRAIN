@@ -22,6 +22,11 @@ use crate::turnos::Lectura;
 const NODOS_POR_FRAGMENTO: usize = 50;
 const CONEXIONES_POR_FRAGMENTO: usize = 50;
 const NODOS_POR_DOCUMENTO: usize = 2000;
+/// Con todo al máximo, guardar un documento ocupa el turno del grafo unos segundos. Mientras,
+/// las demás subidas esperan.
+const CONEXIONES_POR_DOCUMENTO: usize = 5000;
+/// Un mismo nodo cuenta una vez por cada fragmento y forma de escribirlo.
+const MENCIONES_POR_DOCUMENTO: usize = 20_000;
 const NOMBRE_MAXIMO: usize = 200;
 const RELACION_MAXIMA: usize = 60;
 /// Caracteres entre los corchetes. Alcanza para dos nombres y una relación de los más largos.
@@ -110,22 +115,30 @@ pub fn extraer(texto: &str) -> Extraccion {
 /// un límite.
 pub fn extraer_todo<'a>(textos: impl IntoIterator<Item = &'a str>) -> (Vec<Extraccion>, bool) {
     let mut distintos = HashSet::new();
+    let (mut menciones, mut conexiones) = (0, 0);
     let extracciones: Vec<Extraccion> = textos
         .into_iter()
         .map(|texto| {
             let mut parte = extraer(texto);
-            let habia = parte.nodos.len();
+            let habia = (parte.nodos.len(), parte.conexiones.len());
             parte.nodos.retain(|nodo| {
                 let id = &nodo.identificador;
-                distintos.contains(id)
-                    || distintos.len() < NODOS_POR_DOCUMENTO && distintos.insert(id.clone())
+                let cabe = menciones < MENCIONES_POR_DOCUMENTO
+                    && (distintos.contains(id)
+                        || distintos.len() < NODOS_POR_DOCUMENTO && distintos.insert(id.clone()));
+                menciones += usize::from(cabe);
+                cabe
             });
-            if parte.nodos.len() < habia {
-                parte.incompleta = true;
-                parte
-                    .conexiones
-                    .retain(|c| distintos.contains(&c.origen) && distintos.contains(&c.destino));
-            }
+            // Los dos nodos de una conexión se mencionan en su mismo fragmento.
+            let quedan: HashSet<_> = parte.nodos.iter().map(|n| &n.identificador).collect();
+            parte.conexiones.retain(|c| {
+                let cabe = conexiones < CONEXIONES_POR_DOCUMENTO
+                    && quedan.contains(&c.origen)
+                    && quedan.contains(&c.destino);
+                conexiones += usize::from(cabe);
+                cabe
+            });
+            parte.incompleta |= (parte.nodos.len(), parte.conexiones.len()) != habia;
             parte
         })
         .collect();
@@ -985,6 +998,43 @@ mod tests {
         // También avisa si lo que pasó fue el límite de un fragmento.
         let uno: String = (0..51).map(|i| format!("[[dato:{i}]]")).collect();
         assert!(extraer_todo([uno.as_str()]).1);
+    }
+
+    #[test]
+    fn hasta_5000_conexiones_por_documento() {
+        let parte = |i: usize| -> String {
+            let enlaces = (0..50).map(|j| format!("[[dato:a|r{i}-{j}|dato:b]]"));
+            enlaces.collect()
+        };
+        let mut textos: Vec<String> = (0..100).map(parte).collect();
+        let (_, incompleta) = extraer_todo(textos.iter().map(String::as_str));
+        assert!(!incompleta);
+        textos.push("[[dato:a|otra|dato:b]] [[dato:c]]".to_owned());
+        let (partes, incompleta) = extraer_todo(textos.iter().map(String::as_str));
+        assert!(incompleta);
+        let total: usize = partes.iter().map(|parte| parte.conexiones.len()).sum();
+        assert_eq!(total, 5000);
+        // Lo que no se conecta se sigue mencionando.
+        assert_eq!(partes[100].nodos.len(), 3);
+    }
+
+    #[test]
+    fn hasta_20000_menciones_por_documento() {
+        let parte: String = (0..50).map(|i| format!("[[dato:{i}]]")).collect();
+        let mut textos = vec![parte.as_str(); 399];
+        textos.push(&parte[..parte.len() - "[[dato:49]]".len()]);
+        let (_, incompleta) = extraer_todo(textos.iter().copied());
+        assert!(!incompleta);
+        // Solo cabe una más: la conexión perdería su otro nodo.
+        textos.push("[[dato:1|es|dato:2]] [[dato:1|es|dato:1]]");
+        let (partes, incompleta) = extraer_todo(textos.iter().copied());
+        assert!(incompleta);
+        let total: usize = partes.iter().map(|parte| parte.nodos.len()).sum();
+        assert_eq!(total, 20_000);
+        assert_eq!(partes[400].nodos.len(), 1);
+        let conexiones = &partes[400].conexiones;
+        assert_eq!(conexiones.len(), 1);
+        assert_eq!(conexiones[0].origen, conexiones[0].destino);
     }
 
     #[test]

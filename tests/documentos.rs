@@ -694,12 +694,14 @@ async fn el_primer_fragmento_describe_el_archivo() {
         .await
         .unwrap();
 
-    let hoy: String =
-        sqlx::query_scalar("SELECT to_char(creado, 'YYYY-MM-DD') FROM documentos WHERE id = $1")
-            .bind(subida.documento)
-            .fetch_one(&b.propietario)
-            .await
-            .unwrap();
+    let hoy: String = sqlx::query_scalar(
+        "SELECT to_char(creado AT TIME ZONE $2, 'YYYY-MM-DD') FROM documentos WHERE id = $1",
+    )
+    .bind(subida.documento)
+    .bind(&c.zona_horaria)
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
     assert_eq!(
         fragmentos(&b, subida.documento).await,
         [

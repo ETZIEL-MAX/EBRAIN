@@ -9,9 +9,9 @@ use axum::http::{StatusCode, header};
 use cerebro::busqueda::{ErrorBusqueda, Ficha, Resultado, abrir_fragmento, buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
-use cerebro::documentos::{a_papelera, subir_texto};
+use cerebro::documentos::{a_papelera, subir_texto, tiempo_en_el_grafo};
 use cerebro::fragmentar::CARACTERES_MAXIMOS;
-use cerebro::grafo::{vecinos, ver_ficha};
+use cerebro::grafo::{Extraccion, extraer_todo, vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
@@ -428,7 +428,7 @@ async fn si_las_funciones_fallaran_rls_oculta_lo_ajeno() {
 
 /// Busca con una sola conexión y cuenta el trabajo.
 async fn trabajo(admin: &mut PgConnection, c: &Contexto, sujeto: Uuid, consulta: &str) -> Trabajo {
-    let mut trabajo = contar_trabajo(admin, c, async {
+    let mut trabajo = contar_trabajo(admin, &c.bases.lector, async {
         assert_eq!(encontrar(c, sujeto, consulta).await, [], "{consulta}");
     })
     .await;
@@ -1565,6 +1565,7 @@ async fn sembrar_medio_millon(b: &BasePrueba, e: &Empresa) {
         .await
         .unwrap();
     sembrar_grafo(&mut admin).await;
+    sembrar_nodos_ajenos(&mut admin).await;
     sqlx::raw_sql(
         "SET maintenance_work_mem = '512MB';
          CREATE INDEX fragmentos_tsv_idx ON fragmentos USING gin (tsv);",
@@ -1621,6 +1622,91 @@ async fn sembrar_grafo(admin: &mut PgConnection) {
     .execute(admin)
     .await
     .unwrap();
+}
+
+const NODOS_AJENOS: usize = 1_000_000;
+
+/// Un millón de nodos de documentos que no están en la prueba, cada uno con su mención y su
+/// conexión. Así las tablas y los índices del grafo tienen el tamaño de una empresa de años.
+async fn sembrar_nodos_ajenos(admin: &mut PgConnection) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE TEMP TABLE m AS
+             SELECT i, gen_random_uuid() AS nodo, gen_random_uuid() AS conexion,
+                    md5('ajeno ' || i / 10)::uuid AS fragmento
+             FROM generate_series(0, {NODOS_AJENOS} - 1) i;
+         CREATE UNIQUE INDEX ON m (i);
+         ANALYZE m;
+         INSERT INTO nodos (id, tipo) SELECT nodo, 'dato' FROM m;
+         INSERT INTO nodo_identificadores (nodo_id, clase, valor)
+             SELECT nodo, 'nombre', 'dato:ajeno ' || i FROM m;
+         INSERT INTO menciones (nodo_id, fragmento_id, documento_id, nombre_visto)
+             SELECT nodo, fragmento, fragmento, 'ajeno ' || i FROM m;
+         INSERT INTO conexiones (id, origen, destino, tipo)
+             SELECT a.conexion, a.nodo, b.nodo, 'es'
+             FROM m a JOIN m b ON b.i = (a.i + {SALTO}) % {NODOS_AJENOS};
+         INSERT INTO pruebas (conexion_id, fragmento_id, documento_id, metodo)
+             SELECT conexion, fragmento, fragmento, 'regla' FROM m;
+         DROP TABLE m;"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
+/// Entre un nodo ajeno y el que sigue en su cadena: los de una lista quedan repartidos.
+const SALTO: usize = 487;
+
+/// Una lista de esos nodos, cuarenta por fragmento y cada uno conectado con el siguiente si
+/// lleva enlaces. Solo existen los que empiezan con «ajeno».
+fn lista_de_nodos(inicio: &str, desde: usize, cuantos: usize, enlaces: bool) -> Vec<Extraccion> {
+    let nombre = |i: usize| format!("{inicio} {}", (desde + i * SALTO) % NODOS_AJENOS);
+    let renglon = |i: usize| match i + 1 {
+        sigue if enlaces && sigue % 40 > 0 && sigue < cuantos => {
+            format!("[[dato:{}|es|dato:{}]]", nombre(i), nombre(sigue))
+        }
+        _ => format!("[[dato:{}]]", nombre(i)),
+    };
+    let renglones: Vec<String> = (0..cuantos).map(renglon).collect();
+    let partes: Vec<String> = renglones.chunks(40).map(|parte| parte.concat()).collect();
+    let (extracciones, incompleta) = extraer_todo(partes.iter().map(String::as_str));
+    assert!(!incompleta);
+    extracciones
+}
+
+/// Lo que trabaja la base con el turno del grafo para guardar eso.
+async fn guardar_en_el_grafo(
+    b: &BasePrueba,
+    sujeto: Uuid,
+    extracciones: &[Extraccion],
+) -> Duration {
+    let documento = Uuid::new_v4();
+    let fragmentos: Vec<Uuid> = extracciones.iter().map(|_| Uuid::new_v4()).collect();
+    sqlx::query(
+        "WITH d AS (INSERT INTO documentos (id, titulo, clase, subido_por)
+                    VALUES ($1, 'Lista', 'archivo', $2)),
+         v AS (INSERT INTO versiones (id, documento_id, numero, huella, tipo_mime, tamano,
+                                      ruta_relativa, lectura, vigente)
+               VALUES ($1, $1, 1, '', 'text/plain', 1, 'x', 'lista', true))
+         INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
+         SELECT id, $1, $1, orden, '{}', 'x' FROM unnest($3) WITH ORDINALITY f (id, orden)",
+    )
+    .bind(documento)
+    .bind(sujeto)
+    .bind(&fragmentos)
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    let partes = extracciones.iter().zip(&fragmentos);
+    let partes: Vec<_> = partes.map(|(e, f)| e.para_guardar(*f)).collect();
+    let mut tx = b.bases.escribir_como(sujeto).await.unwrap();
+    let segundos: f64 = sqlx::query_scalar("SELECT guardar_extraccion($1, $2::jsonb)")
+        .bind(documento)
+        .bind(serde_json::to_string(&partes).unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    Duration::from_secs_f64(segundos)
 }
 
 async fn sembrar_parte(b: &BasePrueba, e: &Empresa, parte: i32) {
@@ -1858,6 +1944,53 @@ async fn medio_millon_en_menos_de_300_ms() {
             }
         }
     }
+    let sin_margen = margen_del_grafo(&b, e.ana_ventas).await;
     assert!(lentas.is_empty(), "{lentas:?}");
     assert!(distintas.is_empty(), "{distintas:?}");
+    assert!(sin_margen.is_empty(), "{sin_margen:?}");
+}
+
+/// Lo que se espera al subir debe cubrir con holgura lo que trabaja la base, sean los nodos
+/// nuevos o no. Devuelve las listas que no la tienen.
+async fn margen_del_grafo(b: &BasePrueba, sujeto: Uuid) -> Vec<(usize, bool, bool, Duration)> {
+    const VUELTAS: usize = 15;
+    let mut casos = Vec::new();
+    for cuantos in [2, 500, 1000, 2000] {
+        for (enlaces, nuevos) in [(false, false), (false, true), (true, false), (true, true)] {
+            for _ in 0..VUELTAS {
+                casos.push((Uuid::new_v4(), cuantos, enlaces, nuevos));
+            }
+        }
+    }
+    // Revueltas, para que un momento lento de la máquina les toque a todas.
+    casos.sort();
+    let mut tiempos: BTreeMap<_, (Duration, Vec<Duration>)> = BTreeMap::new();
+    for (al_azar, cuantos, enlaces, nuevos) in casos {
+        let desde = (al_azar.as_u128() % NODOS_AJENOS as u128) as usize;
+        let inicio = if nuevos {
+            al_azar.simple().to_string()
+        } else {
+            "ajeno".to_owned()
+        };
+        let lista = lista_de_nodos(&inicio, desde, cuantos, enlaces);
+        let limite = tiempo_en_el_grafo(Duration::from_millis(100), &lista);
+        let trabajo = guardar_en_el_grafo(b, sujeto, &lista).await;
+        let grupo = tiempos.entry((cuantos, enlaces, nuevos)).or_default();
+        grupo.0 = limite;
+        grupo.1.push(trabajo);
+    }
+    let mut sin_margen = Vec::new();
+    for ((cuantos, enlaces, nuevos), (limite, mut suyos)) in tiempos {
+        suyos.sort();
+        let [mediana, mayor] = [suyos[VUELTAS / 2], suyos[VUELTAS - 1]];
+        println!(
+            "guardar {cuantos} nodos, enlaces {enlaces}, nuevos {nuevos}: mediana {mediana:.1?}, \
+             mayor {mayor:.1?}, se esperan {limite:.1?}"
+        );
+        // Con la mediana: el disco a veces se detiene segundos, y no por lo que se guarda.
+        if mediana * 3 > limite {
+            sin_margen.push((cuantos, enlaces, nuevos, mediana));
+        }
+    }
+    sin_margen
 }

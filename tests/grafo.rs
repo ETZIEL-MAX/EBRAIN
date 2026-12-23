@@ -2,7 +2,7 @@
 
 mod comun;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use axum::http::{Request, StatusCode, header};
@@ -467,7 +467,7 @@ async fn un_nodo_ajeno_cuesta_lo_mismo_que_uno_inexistente() {
             let mut trabajos = Vec::new();
             for id in [existe, no_existe] {
                 let pedir = pedir_ambas(&c, e.ana_ventas, id);
-                trabajos.push(contar_trabajo(&mut admin, &c, pedir).await);
+                trabajos.push(contar_trabajo(&mut admin, &c.bases.lector, pedir).await);
             }
             assert_eq!(trabajos[0], trabajos[1], "{valor}, {ordenes}");
             assert!(trabajos[0]["menciones_pkey"].0 > 0, "{trabajos:?}");
@@ -509,7 +509,7 @@ async fn lo_ajeno_no_agrega_trabajo_a_un_nodo_conocido() {
                 let vecinos = conocidos(&c, e.ana_ventas, conocido, None).await.vecinos;
                 assert_eq!(vecinos.len(), 1);
             };
-            let trabajo = contar_trabajo(&mut admin, &c, pedir).await;
+            let trabajo = contar_trabajo(&mut admin, &c.bases.lector, pedir).await;
             let del_grafo = trabajo.into_iter().filter(|(nombre, _)| {
                 ["menciones", "pruebas", "conexiones", "nodos"]
                     .iter()
@@ -918,13 +918,16 @@ async fn una_nota_llena_de_enlaces_se_guarda_a_tiempo() {
 
     println!("{} KB en {:.1?}", texto.len() / 1024, inicio.elapsed());
     assert!(subida.aviso.is_some());
-    let distintos: i64 =
-        sqlx::query_scalar("SELECT count(DISTINCT nodo_id) FROM menciones WHERE documento_id = $1")
-            .bind(subida.documento)
-            .fetch_one(&b.propietario)
-            .await
-            .unwrap();
-    assert_eq!(distintos, 2000);
+    let guardado: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(DISTINCT nodo_id), count(*),
+                (SELECT count(*) FROM pruebas WHERE documento_id = $1)
+         FROM menciones WHERE documento_id = $1",
+    )
+    .bind(subida.documento)
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+    assert_eq!(guardado, (2000, 20_000, 5000));
     assert!(inicio.elapsed() < Duration::from_secs(20));
 }
 
@@ -1230,6 +1233,252 @@ async fn la_base_revisa_lo_que_entra_al_grafo() {
     );
 }
 
+/// Una sola conexión para escribir, recién abierta: sus planes son los que ella misma preparó.
+async fn con_una_escritura(b: &BasePrueba) -> Contexto {
+    let mut config = b.config.clone();
+    config.conexiones_por_reserva = 1;
+    Contexto::nuevo(Bases::conectar(&config).await.unwrap(), &config)
+}
+
+/// Agrega nodos ajenos, cada uno conectado con el siguiente y con «dato:comun».
+async fn sembrar_nodos(b: &BasePrueba, cuantos: i32) {
+    let mut admin = b.administrador().await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica; SET track_counts = off;
+         INSERT INTO nodos (id, tipo)
+             SELECT md5('n' || i)::uuid, 'dato' FROM generate_series(1, {cuantos}) i;
+         INSERT INTO nodo_identificadores (nodo_id, clase, valor)
+             SELECT md5('n' || i)::uuid, 'nombre', 'dato:ajeno ' || i
+             FROM generate_series(1, {cuantos}) i;
+         INSERT INTO conexiones (id, origen, destino, tipo)
+             SELECT gen_random_uuid(), md5('n' || i)::uuid, md5('n' || i + 1)::uuid, 'es'
+                 FROM generate_series(1, {cuantos}) i
+             UNION ALL
+             SELECT gen_random_uuid(), md5('n' || i)::uuid, nodo_id, 'es'
+                 FROM generate_series(1, {cuantos}) i, nodo_identificadores
+                 WHERE valor = 'dato:comun';"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+}
+
+/// Lo que hizo la base en el grafo al guardar esa nota: recorridos y filas de cada índice y
+/// tabla. Los bloques no: dependen de dónde quedó cada fila.
+async fn trabajo_al_subir(
+    b: &BasePrueba,
+    c: &Contexto,
+    sujeto: Uuid,
+    texto: &str,
+) -> BTreeMap<String, (i64, i64)> {
+    let subida = async {
+        subir(c, sujeto, None, texto).await;
+    };
+    let trabajo = contar_trabajo(&mut b.administrador().await, &c.bases.app, subida).await;
+    let mut del_grafo = BTreeMap::new();
+    for (nombre, (recorridos, filas, _)) in trabajo {
+        let nombre = match nombre.as_str() {
+            // Tres índices llevan directo a un fragmento: da igual cuál se use.
+            indice if indice.starts_with("fragmentos_") => "índices de fragmentos",
+            otro => otro,
+        };
+        if [
+            "nodo",
+            "menciones",
+            "conexiones",
+            "pruebas",
+            "fragmentos",
+            "índices",
+        ]
+        .iter()
+        .any(|tabla| nombre.starts_with(tabla))
+        {
+            let suma: &mut (i64, i64) = del_grafo.entry(nombre.to_owned()).or_default();
+            suma.0 += recorridos;
+            suma.1 += filas;
+        }
+    }
+    del_grafo
+}
+
+/// Si guardar costara más con un grafo grande, el tiempo dejaría de depender solo de la nota.
+#[tokio::test]
+async fn guardar_cuesta_lo_mismo_con_muchos_nodos_ajenos() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    // Las estadísticas solo cambian cuando lo dice la prueba.
+    sqlx::raw_sql(
+        "ALTER TABLE nodos SET (autovacuum_enabled = false);
+         ALTER TABLE nodo_identificadores SET (autovacuum_enabled = false);
+         ALTER TABLE menciones SET (autovacuum_enabled = false);
+         ALTER TABLE conexiones SET (autovacuum_enabled = false);
+         ALTER TABLE pruebas SET (autovacuum_enabled = false);",
+    )
+    .execute(&b.propietario)
+    .await
+    .unwrap();
+    // Una lista larga y una nota con un solo enlace, siempre con nodos que ya existen.
+    let lista = |i: i32| -> String {
+        (0..1000)
+            .map(|j| format!("{i:03} [[dato:{j}|es|dato:{}]]\n", (j + 1) % 1000))
+            .collect()
+    };
+    let corta = |i: i32| format!("{i:03} [[dato:1|es|dato:comun]]");
+    let de_siempre = con_una_escritura(&b).await;
+    // Las primeras veces, PostgreSQL además prepara los planes.
+    for i in 0..8 {
+        subir(&de_siempre, e.ana_ventas, None, &lista(i)).await;
+        subir(&de_siempre, e.ana_ventas, None, &corta(i)).await;
+    }
+    let medir = async |c: &Contexto, i: i32| {
+        [
+            trabajo_al_subir(&b, c, e.ana_ventas, &lista(i)).await,
+            trabajo_al_subir(&b, c, e.ana_ventas, &corta(i)).await,
+        ]
+    };
+    let con_pocos = medir(&de_siempre, 100).await;
+    // Dos recorridos de tablas pequeñas también serían iguales.
+    for trabajo in &con_pocos {
+        for tabla in ["nodos", "nodo_identificadores", "conexiones", "fragmentos"] {
+            assert_eq!(trabajo[tabla].0, 0, "{tabla}");
+        }
+    }
+
+    sembrar_nodos(&b, 100_000).await;
+
+    for (i, estadisticas) in [(200, "VACUUM"), (300, "VACUUM ANALYZE")] {
+        if i > 200 {
+            sqlx::query(estadisticas)
+                .execute(&b.propietario)
+                .await
+                .unwrap();
+        }
+        let recien_abierta = con_una_escritura(&b).await;
+        for (j, c) in [&de_siempre, &recien_abierta].into_iter().enumerate() {
+            let con_muchos = medir(c, i + j as i32).await;
+            assert_eq!(con_muchos, con_pocos, "{estadisticas}, conexión {j}");
+        }
+    }
+}
+
+/// Lo que otras áreas conectaron entre los mismos dos nodos no debe notarse.
+#[tokio::test]
+async fn las_conexiones_ajenas_entre_dos_nodos_no_agregan_trabajo() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_una_escritura(&b).await;
+    // Son 2,000 entre «a» y «b», y una entre «c» y «d».
+    for i in 0..40 {
+        let ajenas: String = (0..50)
+            .map(|j| format!("[[dato:a|r{i}-{j}|dato:b]] "))
+            .collect();
+        nota(&c, e.beto_compras, &ajenas).await;
+    }
+    nota(&c, e.beto_compras, "[[dato:c|es|dato:d]]").await;
+    let mias = |origen: &str, destino: &str| -> String {
+        (0..50)
+            .map(|j| format!("[[dato:{origen}|mia {j}|dato:{destino}]] "))
+            .collect()
+    };
+
+    for ordenes in ["VACUUM", "VACUUM ANALYZE"] {
+        sqlx::query(ordenes).execute(&b.propietario).await.unwrap();
+        let mut trabajos = Vec::new();
+        for (origen, destino) in [("a", "b"), ("c", "d")] {
+            let texto = format!("{ordenes} {}", mias(origen, destino));
+            trabajos.push(trabajo_al_subir(&b, &c, e.ana_ventas, &texto).await);
+        }
+        assert_eq!(trabajos[0], trabajos[1], "{ordenes}");
+    }
+}
+
+/// Comprobar el fragmento de cada mención no debe recorrer los demás del documento.
+#[tokio::test]
+async fn cada_fragmento_cuesta_lo_mismo_en_una_nota_larga() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_una_escritura(&b).await;
+    let relleno = "palabra ".repeat(140);
+    let texto = |i: i32, fragmentos: i32| -> String {
+        (0..fragmentos)
+            .map(|j| format!("[[dato:a|es|dato:b]] {i} {j} {relleno}\n\n"))
+            .collect()
+    };
+    // Casi todos los documentos tienen un fragmento: es lo que dicen las estadísticas.
+    for i in 0..60 {
+        nota(&c, e.ana_ventas, &format!("nada {i}")).await;
+    }
+    sqlx::query("VACUUM ANALYZE")
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+
+    let subida = trabajo_al_subir(&b, &c, e.ana_ventas, &texto(1, 300)).await;
+
+    let fragmentos: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT fragmento_id) FROM pruebas WHERE documento_id =
+             (SELECT documento_id FROM pruebas GROUP BY 1 ORDER BY count(*) DESC LIMIT 1)",
+    )
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+    assert!(fragmentos >= 300, "{fragmentos}");
+    // Uno por cada mención y uno por cada prueba.
+    assert_eq!(
+        subida["índices de fragmentos"],
+        (fragmentos * 3, fragmentos * 3)
+    );
+}
+
+/// Publicar lo que se acaba de subir ocurre con el turno del grafo: no debe recorrer todo lo que
+/// ve quien sube.
+#[tokio::test]
+async fn publicar_lo_propio_no_recorre_lo_visible() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = con_una_escritura(&b).await;
+    let mut admin = b.administrador().await;
+    let mut trabajos = Vec::new();
+    for vuelta in 0..2 {
+        // Las primeras veces, PostgreSQL además prepara los planes.
+        for _ in 0..7 {
+            let (documento, _) = por_revisar(&b, e.ana_ventas).await;
+            confirmar(&c, &sesion(e.ana_ventas), documento, &[e.ventas])
+                .await
+                .unwrap();
+        }
+        let (documento, _) = por_revisar(&b, e.ana_ventas).await;
+        let publicar = async {
+            confirmar(&c, &sesion(e.ana_ventas), documento, &[e.ventas])
+                .await
+                .unwrap();
+        };
+        let trabajo = contar_trabajo(&mut admin, &c.bases.app, publicar).await;
+        let filas = |tabla: &str| -> i64 {
+            let suyos = trabajo
+                .iter()
+                .filter(|(nombre, _)| nombre.starts_with(tabla));
+            suyos.map(|(_, (_, filas, _))| filas).sum()
+        };
+        trabajos.push(filas("documento"));
+        if vuelta == 0 {
+            sqlx::query(
+                "WITH d AS (INSERT INTO documentos (id, titulo, clase, estado, subido_por)
+                            SELECT md5('muchos ' || i)::uuid, 'Otro', 'archivo', 'listo', $1
+                            FROM generate_series(1, 2000) i)
+                 INSERT INTO documento_areas (documento_id, area_id)
+                 SELECT md5('muchos ' || i)::uuid, $2 FROM generate_series(1, 2000) i",
+            )
+            .bind(e.dueno)
+            .bind(e.ventas)
+            .execute(&b.propietario)
+            .await
+            .unwrap();
+        }
+    }
+    assert!(trabajos[1] < trabajos[0] + 50, "{trabajos:?}");
+}
+
 /// Lo que llega mientras alguien confirma el documento no se publica sin revisar.
 #[tokio::test]
 async fn el_grafo_espera_a_quien_confirma() {
@@ -1424,9 +1673,9 @@ async fn el_turno_de_subir_dura_hasta_la_respuesta() {
 
     for se_va in [false, true] {
         let inicio = Instant::now();
-        // La de Ana responde a los dos pasos, por sus 400 nodos; la de Beto, a uno.
+        // La de Ana responde a los dos pasos, por sus 150 nodos; la de Beto, a uno.
         let renglon = |i| format!("a{i}@empresa.mx tiene su lugar en la lista {se_va}\n");
-        let nodos: String = (0..400).map(renglon).collect();
+        let nodos: String = (0..150).map(renglon).collect();
         let suben = async {
             let ambas = async {
                 tokio::join!(
@@ -1468,7 +1717,7 @@ async fn el_turno_de_subir_dura_hasta_la_respuesta() {
 
 /// Con este paso, guardar un nodo en el grafo dura 2 segundos y centésimas.
 const PASO_LENTO: Duration = Duration::from_secs(10);
-const UN_NODO: Duration = Duration::from_millis(2028);
+const UN_NODO: Duration = Duration::from_millis(2061);
 
 /// Si nadie tiene el turno para guardar en el grafo.
 async fn grafo_libre(b: &BasePrueba) -> bool {
@@ -1729,9 +1978,30 @@ async fn el_turno_se_libera_cuando_la_base_termina() {
             vecinos(c, &suya, e.nodo_comun, None)
         )
     };
-    let un_poco = Duration::from_millis(300);
-    assert!(tokio::time::timeout(un_poco, dos).await.is_err());
+    // Irse antes de que la base empiece sí deja libres los lugares.
+    let mut administrador = b.administrador().await;
+    let empiezan = async {
+        loop {
+            let en_curso: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event = 'PgSleep'",
+            )
+            .fetch_one(&mut administrador)
+            .await
+            .unwrap();
+            if en_curso == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = empiezan => {}
+        _ = dos => panic!("terminaron antes de irse"),
+    }
 
+    let un_poco = Duration::from_millis(300);
     let mut tercera = std::pin::pin!(c.lecturas.tomar(e.ana_ventas, Lectura::Grafo));
     let espera = tokio::time::timeout(un_poco, &mut tercera).await;
     assert!(espera.is_err(), "quedó libre antes de tiempo");
