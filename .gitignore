@@ -1,3 +1,6 @@
 /target
 /datos
 .env
+# Respaldos
+*.dump
+originales.tgz

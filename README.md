@@ -1,0 +1,171 @@
+# Cerebro
+
+El cerebro de una empresa, en su propia computadora. Guarda notas, las conecta por personas,
+proveedores, proyectos y datos, y responde a personas y a IA. Cada quien ve solo sus áreas, y
+ninguna IA puede cambiar ni borrar nada.
+
+Por ahora recibe texto (por ejemplo `.txt` y `.md`) y se usa por API y por MCP. Todavía no tiene página web.
+
+## Instalar
+
+Necesitas Docker con Compose: [Docker Engine](https://docs.docker.com/engine/install/ubuntu/) en
+Ubuntu 24.04 o [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) en
+Windows. Los comandos se escriben en esta carpeta y son iguales en los dos, salvo donde se indica.
+
+1. Copia `.env.example` como `.env` y pon una clave larga y distinta en cada renglón.
+
+   En Ubuntu, esto lo hace solo:
+
+   ```bash
+   (umask 077; while IFS= read -r r; do case $r in CEREBRO_CLAVE_*=) echo "$r$(openssl rand -hex 24)";; *) echo "$r";; esac; done < .env.example > .env)
+   ```
+
+   En Windows, con PowerShell:
+
+   ```powershell
+   Get-Content .env.example -Encoding UTF8 | ForEach-Object { if ($_ -match '^CEREBRO_CLAVE_\w+=$') { $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $_ + [BitConverter]::ToString($b).Replace('-', '').ToLower() } else { $_ } } | Set-Content .env -Encoding ASCII
+   ```
+
+2. Enciéndelo. La primera vez tarda varios minutos porque lo compila:
+
+   ```
+   docker compose up -d --build --wait
+   ```
+
+Queda en `http://127.0.0.1:8090`, solo para esta computadora, y vuelve a encender con Docker. No
+subas `.env` a ningún repositorio ni lo mandes por mensaje.
+
+## Dueño, áreas y tokens
+
+La administración se hace con `docker compose run --rm admin <comando>`. Sin comando muestra la
+ayuda completa. Los comandos que crean algo devuelven su identificador; con ese se indica después.
+
+```
+docker compose run --rm admin iniciar --dueno "Nombre"
+docker compose run --rm admin area crear Ventas
+docker compose run --rm admin area crear Nóminas --solo-ia-local
+docker compose run --rm admin sujeto persona "Ana"
+docker compose run --rm admin area asignar <sujeto> <área> --responsable
+docker compose run --rm admin token crear <sujeto> --dias 90 --puede-subir
+```
+
+- **Responsable** publica en su área y manda a la papelera lo que es solo de sus áreas. Sin
+  `--responsable`, solo lee. El dueño ve y hace todo; solo esa persona cambia las áreas de un
+  documento ya publicado y restaura de la papelera.
+- **`--solo-ia-local`** impide que una IA de internet lea esa área. Un documento que esté en esa
+  área y en otra tampoco se le muestra.
+- **El token se muestra una sola vez.** Sin `--puede-subir` solo sirve para leer.
+- **Alguien se va:** `sujeto baja <sujeto>` revoca sus tokens y le quita sus áreas. Lo que subió se
+  conserva.
+- `area lista`, `sujeto lista` y `token lista` muestran lo que hay.
+
+## Subir una nota
+
+Si quien sube es responsable de una sola área, la nota se publica ahí; para elegir otra se agrega
+`&area=<área>`. En los demás casos queda «Por revisar»: solo la ven quien la subió y el dueño, hasta
+que alguien con permiso la confirma con sus áreas. Lo que sube una IA siempre queda así.
+
+```bash
+curl -X POST "http://127.0.0.1:8090/api/documentos?titulo=Cotizaci%C3%B3n%20Norte" \
+     -H "Authorization: Bearer $TOKEN" --data-binary @cotizacion.md
+curl -X POST "http://127.0.0.1:8090/api/documentos/<documento>/confirmar" \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"areas": ["<área>"]}'
+```
+
+Para conectar cosas, escribe `[[tipo:nombre]]` dentro de la nota: `[[proveedor:Aceros del Norte]]`.
+
+## Conectar una IA
+
+Cada IA lleva su propio sujeto y su propio token. **Nunca le pongas el token de una persona**:
+`/mcp` lo rechaza, y por la API la IA podría hacer todo lo que esa persona puede.
+
+```
+docker compose run --rm admin sujeto ia "Claude de ventas"
+docker compose run --rm admin area asignar <sujeto> <área de ventas>
+docker compose run --rm admin token crear <sujeto> --dias 90
+```
+
+Se considera externa. Usa `--local` solo si el modelo corre en una computadora de la empresa.
+
+En Claude Code:
+
+```
+claude mcp add --transport http cerebro http://127.0.0.1:8090/mcp --header "Authorization: Bearer <token>"
+```
+
+La carpeta `skills/cerebro-consultar` le enseña a buscar con sinónimos y a citar. Cópiala a
+`.claude/skills/` de tu proyecto o de tu usuario. Es opcional: lo esencial llega por MCP.
+
+### Fuera de esta computadora
+
+Una IA que trabaja en internet necesita una dirección pública. **Siempre con HTTPS**: sin él, el
+token viaja a la vista. Con un proxy o un túnel:
+
+1. Publica **solo `/mcp`**, nunca `/api` ni PostgreSQL.
+2. Pon el nombre público en `.env`, por ejemplo `CEREBRO_HOSTS=cerebro.miempresa.mx`, y repite
+   `docker compose up -d --wait`. Cualquier otro nombre se rechaza.
+3. Limita las peticiones y las conexiones por cliente en el proxy. El cerebro reparte su trabajo
+   entre sujetos, pero no distingue a los desconocidos, y cada intento sin permiso se registra.
+4. Usa tokens que venzan pronto y revócalos cuando ya no hagan falta.
+
+Una llave fija es la misma para todos los que usan ese conector. Si lo comparte un equipo, dale solo
+áreas que todo el equipo pueda ver.
+
+## Respaldar
+
+Son dos cosas y van juntas: la base y los archivos originales. **Primero la base**, para que no
+mencione un original que no quedó en la copia.
+
+```
+docker compose exec db pg_dump -U postgres -Fc -f /tmp/cerebro.dump cerebro
+docker compose cp db:/tmp/cerebro.dump cerebro.dump
+docker compose exec db rm /tmp/cerebro.dump
+docker run --rm -v cerebro_originales:/datos:ro -v "${PWD}:/respaldo" ubuntu:24.04 tar -C /datos -czf /respaldo/originales.tgz .
+```
+
+Los dos archivos contienen todo lo de la empresa, sin cifrar: guárdalos en otro disco, con acceso
+limitado. Respalda también `.env`, aparte.
+
+## Restaurar
+
+**Reemplaza todo lo que haya en el cerebro.** En una computadora nueva, instala primero. Con los dos
+archivos en esta carpeta:
+
+```
+docker compose stop cerebro
+docker compose cp cerebro.dump db:/tmp/cerebro.dump
+docker compose exec db dropdb -U postgres --force cerebro
+docker compose exec db createdb -U postgres cerebro
+docker compose exec db pg_restore -U postgres -d cerebro --exit-on-error /tmp/cerebro.dump
+docker compose exec db rm /tmp/cerebro.dump
+docker run --rm -v cerebro_originales:/datos -v "${PWD}:/respaldo:ro" ubuntu:24.04 tar -C /datos -xzpf /respaldo/originales.tgz
+docker compose up -d --wait
+```
+
+## Qué se registra
+
+Cada petición deja un renglón en la tabla `auditoria`: quién, qué, cuándo y con qué resultado. Si no
+se puede registrar, no se entrega la respuesta. Se guarda lo que se buscó (hasta 500 caracteres),
+sin tokens. Un cambio puede quedar hecho aunque falle su registro; en ese caso se responde con error.
+
+## Límites conocidos
+
+- «Restringida» solo se anota en el área: todavía no protege nada.
+- Las respuestas salen en pasos de 100 ms para que lo que tardan no revele lo que alguien no puede
+  ver. Con palabras muy comunes y muchos documentos ajenos puede quedar una diferencia pequeña.
+- Quien administra la computadora puede leer la base. El cerebro protege entre sujetos, no contra
+  quien controla el equipo.
+
+## Desarrollo
+
+```
+docker compose up -d --wait db-pruebas
+cargo test
+bash scripts/probar-ubuntu.sh
+bash scripts/medir.sh
+```
+
+Las pruebas usan su propia base, en el puerto 5435 y con claves fijas. Nunca tocan la instalación.
+Varias miden tiempos: si la computadora está ocupada, pueden fallar sin que haya un error.
+`medir.sh` revisa que el cerebro encendido use menos de 500 MB en reposo.
