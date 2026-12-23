@@ -3,7 +3,8 @@
 mod comun;
 
 use std::ffi::{OsStr, OsString};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -517,7 +518,12 @@ fn codigo(error: sqlx::Error) -> String {
 
 /// Ejecuta el programa como lo haría quien administra, solo con la clave del gestor.
 fn cerebro(b: &BasePrueba, argumentos: &[impl AsRef<OsStr>]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cerebro"))
+    comando(b, argumentos).output().unwrap()
+}
+
+fn comando(b: &BasePrueba, argumentos: &[impl AsRef<OsStr>]) -> Command {
+    let mut comando = Command::new(env!("CARGO_BIN_EXE_cerebro"));
+    comando
         .args(argumentos)
         .env("CEREBRO_DB_SERVIDOR", &b.config.servidor)
         .env("CEREBRO_DB_PUERTO", b.config.puerto.to_string())
@@ -529,9 +535,8 @@ fn cerebro(b: &BasePrueba, argumentos: &[impl AsRef<OsStr>]) -> Output {
         .env_remove("CEREBRO_CLAVE_ADMIN")
         .env_remove("CEREBRO_CLAVE_LECTOR")
         .env_remove("CEREBRO_CLAVE_APP")
-        .env_remove("CEREBRO_CLAVE_AUDITOR")
-        .output()
-        .unwrap()
+        .env_remove("CEREBRO_CLAVE_AUDITOR");
+    comando
 }
 
 /// Lo que imprime un comando que termina bien.
@@ -590,11 +595,220 @@ async fn se_administra_por_comandos() {
     salida(&b, &["area", "quitar", ia, area]);
 }
 
+/// Lo que explica un comando que falla.
+fn error_de(b: &BasePrueba, argumentos: &[&str]) -> String {
+    let resultado = cerebro(b, argumentos);
+    assert!(!resultado.status.success(), "{argumentos:?}");
+    assert!(resultado.stdout.is_empty(), "{argumentos:?}");
+    String::from_utf8(resultado.stderr).unwrap()
+}
+
+#[tokio::test]
+async fn dar_de_baja_quita_todos_sus_tokens_y_areas() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let admin = administracion(&b).await;
+    let mut suyos = Vec::new();
+    for puede_subir in [true, false] {
+        let nuevo = admin.crear_token(e.ana_ventas, 30, puede_subir).await;
+        suyos.push(nuevo.unwrap().texto);
+    }
+    let de_luis = admin.crear_token(e.luis_ventas, 30, false).await.unwrap();
+    let ana = e.ana_ventas.to_string();
+
+    let (_, avisos) = salida_y_avisos(&b, &["sujeto", "baja", &ana]);
+
+    assert!(avisos.contains("Tokens revocados: 2"), "{avisos}");
+    assert!(avisos.contains("Áreas quitadas: 1"), "{avisos}");
+    for token in &suyos {
+        let resultado = sesion::validar(&b.bases, token).await;
+        assert!(matches!(resultado, Err(ErrorSesion::Invalido)));
+    }
+    // Nadie más pierde nada, y lo que subió se conserva.
+    assert!(sesion::validar(&b.bases, &de_luis.texto).await.is_ok());
+    let quedan: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sujeto_areas WHERE sujeto_id = $1),
+                (SELECT count(*) FROM sujeto_areas),
+                (SELECT count(*) FROM documentos WHERE subido_por = $1 AND estado = 'listo')",
+    )
+    .bind(e.ana_ventas)
+    .fetch_one(&b.propietario)
+    .await
+    .unwrap();
+    assert_eq!(quedan, (0, 3, 1));
+
+    // Repetirlo no falla: lo que se pide ya está hecho.
+    let (_, avisos) = salida_y_avisos(&b, &["sujeto", "baja", &ana]);
+    assert!(avisos.contains("Tokens revocados: 0"), "{avisos}");
+}
+
+/// Sin dueño nadie podría revisar, mover ni restaurar documentos.
+#[tokio::test]
+async fn al_dueno_no_se_le_da_de_baja() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let token = administracion(&b)
+        .await
+        .crear_token(e.dueno, 30, true)
+        .await
+        .unwrap()
+        .texto;
+
+    let error = error_de(&b, &["sujeto", "baja", &e.dueno.to_string()]);
+    assert!(
+        error.contains("al dueño no se le puede dar de baja"),
+        "{error}"
+    );
+    assert!(sesion::validar(&b.bases, &token).await.is_ok());
+
+    let error = error_de(&b, &["sujeto", "baja", &Uuid::new_v4().to_string()]);
+    assert!(error.contains("no existe ese sujeto"), "{error}");
+}
+
+/// Si otra ventana le está creando un token en ese momento, la baja lo espera y lo revoca.
+#[tokio::test]
+async fn la_baja_alcanza_al_token_que_se_esta_creando() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let mut tx = b.propietario.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO tokens (id, sujeto_id, hash, vence)
+         VALUES ($1, $1, 'x', now() + interval '1 day')",
+    )
+    .bind(e.ana_ventas)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let mut baja = comando(&b, &["sujeto", "baja", &e.ana_ventas.to_string()])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut admin = b.administrador().await;
+    let limite = Instant::now() + Duration::from_secs(20);
+    loop {
+        let espera: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+                            WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        if espera {
+            break;
+        }
+        let termino = baja.try_wait().unwrap();
+        assert!(termino.is_none(), "la baja no esperó: {termino:?}");
+        assert!(Instant::now() < limite, "la baja nunca llegó a esperar");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tx.commit().await.unwrap();
+
+    assert!(baja.wait().unwrap().success());
+    let revocado: bool = sqlx::query_scalar("SELECT revocado FROM tokens WHERE id = $1")
+        .bind(e.ana_ventas)
+        .fetch_one(&b.propietario)
+        .await
+        .unwrap();
+    assert!(revocado);
+}
+
+#[tokio::test]
+async fn corregir_un_area_aplica_en_la_siguiente_llamada() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let ventas = e.ventas.to_string();
+    let ve = async || {
+        let mut tx = b.bases.leer_como(e.ia_ventas).await.unwrap();
+        let vistos: i64 = sqlx::query_scalar("SELECT count(*) FROM documentos")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        vistos
+    };
+    let marcas = async || {
+        let marcas: (bool, bool) =
+            sqlx::query_as("SELECT restringida, solo_ia_local FROM areas WHERE id = $1")
+                .bind(e.ventas)
+                .fetch_one(&b.propietario)
+                .await
+                .unwrap();
+        marcas
+    };
+    assert_eq!(ve().await, 1);
+
+    salida(&b, &["area", "cambiar", &ventas, "--solo-ia-local", "si"]);
+    assert_eq!((ve().await, marcas().await), (0, (false, true)));
+
+    // Lo que no se menciona se queda como estaba.
+    salida(&b, &["area", "cambiar", &ventas, "--restringida", "sí"]);
+    assert_eq!(marcas().await, (true, true));
+
+    let ambas = ["--solo-ia-local", "no", "--restringida", "no"];
+    salida(&b, &[&["area", "cambiar", &ventas][..], &ambas].concat());
+    assert_eq!((ve().await, marcas().await), (1, (false, false)));
+
+    // Las demás áreas no cambian.
+    let nominas: bool = sqlx::query_scalar("SELECT solo_ia_local FROM areas WHERE id = $1")
+        .bind(e.nominas)
+        .fetch_one(&b.propietario)
+        .await
+        .unwrap();
+    assert!(nominas);
+}
+
+#[tokio::test]
+async fn una_correccion_dudosa_no_cambia_nada() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let nominas = e.nominas.to_string();
+
+    for resto in [
+        &[][..],
+        &["--solo-ia-local"],
+        &["--solo-ia-local", "quizá"],
+        &["--solo-ia-local", "no", "--otra", "no"],
+        &["--solo-ia-local", "no", "--solo-ia-local", "si"],
+    ] {
+        error_de(&b, &[&["area", "cambiar", &nominas][..], resto].concat());
+    }
+    let nadie = Uuid::new_v4().to_string();
+    let error = error_de(&b, &["area", "cambiar", &nadie, "--restringida", "no"]);
+    assert!(error.contains("no existe esa área"), "{error}");
+
+    let marcas: (bool, bool) =
+        sqlx::query_as("SELECT restringida, solo_ia_local FROM areas WHERE id = $1")
+            .bind(e.nominas)
+            .fetch_one(&b.propietario)
+            .await
+            .unwrap();
+    assert_eq!(marcas, (true, true));
+}
+
+/// Mientras ninguna regla use la marca, quien la pone debe saberlo.
+#[tokio::test]
+async fn al_marcar_restringida_se_avisa_que_aun_no_protege() {
+    let b = base_de_prueba().await;
+    let aviso = "«restringida» todavía no protege";
+
+    let (id, avisos) = salida_y_avisos(&b, &["area", "crear", "nóminas", "--restringida"]);
+    assert!(avisos.contains(aviso), "{avisos}");
+    let cambiar = |valor| {
+        let argumentos = ["area", "cambiar", id.trim_end(), "--restringida", valor];
+        salida_y_avisos(&b, &argumentos).1
+    };
+    assert!(cambiar("si").contains(aviso));
+    assert!(!cambiar("no").contains(aviso));
+    let (_, avisos) = salida_y_avisos(&b, &["area", "crear", "ventas", "--solo-ia-local"]);
+    assert!(!avisos.contains(aviso), "{avisos}");
+}
+
 /// Es fácil pegar el token donde va su identificador.
 #[tokio::test]
 async fn un_comando_mal_escrito_no_repite_el_token() {
     let b = base_de_prueba().await;
     let token = format!("crb_{}", "A".repeat(43));
+    let nadie = Uuid::new_v4().to_string();
 
     for argumentos in [
         &["token", "revocar", &token][..],
@@ -609,6 +823,9 @@ async fn un_comando_mal_escrito_no_repite_el_token() {
         &["sujeto", "ia", "Claude", &token],
         &["token", &token],
         &["iniciar", "--dueno"],
+        &["sujeto", "baja", &token],
+        &["area", "cambiar", &token, "--restringida", "si"],
+        &["area", "cambiar", &nadie, "--restringida", &token],
     ] {
         let resultado = cerebro(&b, argumentos);
         assert!(!resultado.status.success(), "{argumentos:?}");

@@ -19,6 +19,19 @@ pub struct NuevaArea<'a> {
     pub solo_ia_local: bool,
 }
 
+/// Lo que se corrige de un área. `None` lo deja como está.
+#[derive(Default)]
+pub struct CambiosDeArea {
+    pub restringida: Option<bool>,
+    pub solo_ia_local: Option<bool>,
+}
+
+/// Lo que se quitó al dar de baja.
+pub struct Baja {
+    pub tokens: u64,
+    pub areas: u64,
+}
+
 #[derive(Clone, Copy)]
 pub enum NuevoSujeto {
     Persona,
@@ -116,6 +129,51 @@ impl Administracion {
         .await
         .map_err(explicar)?;
         Ok(id)
+    }
+
+    /// Se aplica desde la siguiente consulta, también a lo que ya está en el área.
+    pub async fn cambiar_area(&self, area: Uuid, cambios: CambiosDeArea) -> anyhow::Result<()> {
+        let cambio = sqlx::query(
+            "UPDATE areas SET restringida = coalesce($2, restringida),
+                              solo_ia_local = coalesce($3, solo_ia_local)
+             WHERE id = $1",
+        )
+        .bind(area)
+        .bind(cambios.restringida)
+        .bind(cambios.solo_ia_local)
+        .execute(&self.gestor)
+        .await?;
+        ensure!(cambio.rows_affected() == 1, "no existe esa área");
+        Ok(())
+    }
+
+    /// Revoca todos sus tokens y le quita todas sus áreas. Conserva al sujeto, porque lo que
+    /// subió sigue a su nombre.
+    pub async fn dar_de_baja(&self, sujeto: Uuid) -> anyhow::Result<Baja> {
+        let mut tx = self.gestor.begin().await?;
+        // Espera a quien le esté dando un token o un área en este momento, para alcanzarlo.
+        let es_dueno: Option<bool> =
+            sqlx::query_scalar("SELECT es_dueno FROM sujetos WHERE id = $1 FOR UPDATE")
+                .bind(sujeto)
+                .fetch_optional(&mut *tx)
+                .await?;
+        ensure!(
+            !es_dueno.context("no existe ese sujeto")?,
+            "al dueño no se le puede dar de baja; revoca sus tokens con «cerebro token revocar»"
+        );
+        let tokens =
+            sqlx::query("UPDATE tokens SET revocado = true WHERE sujeto_id = $1 AND NOT revocado")
+                .bind(sujeto)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        let areas = sqlx::query("DELETE FROM sujeto_areas WHERE sujeto_id = $1")
+            .bind(sujeto)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(Baja { tokens, areas })
     }
 
     /// Si ya tenía el área, cambia su rol.

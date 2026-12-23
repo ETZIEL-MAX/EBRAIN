@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use cerebro::administracion::{Administracion, Lista, NuevaArea, NuevoSujeto, Rol};
+use cerebro::administracion::{Administracion, CambiosDeArea, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
 use cerebro::contexto::Contexto;
 use cerebro::{api, preparar, servidor};
@@ -23,6 +23,9 @@ Administración:
   iniciar --dueno <nombre>
       Crea al dueño. Solo funciona si todavía no hay uno
   area crear <nombre> [--restringida] [--solo-ia-local]
+      --restringida solo queda anotada: todavía no protege nada
+  area cambiar <área> [--restringida si|no] [--solo-ia-local si|no]
+      Corrige lo que se indique; lo demás se queda como está
   area asignar <sujeto> <área> [--responsable]
       Sin --responsable, el sujeto solo puede leer
   area quitar <sujeto> <área>
@@ -30,6 +33,8 @@ Administración:
   sujeto persona <nombre>
   sujeto ia <nombre> [--local]
       Sin --local, la IA se trata como externa
+  sujeto baja <sujeto>
+      Revoca todos sus tokens y le quita todas sus áreas. Lo que subió se conserva
   sujeto lista
   token crear <sujeto> --dias <número> [--puede-subir]
       Muestra el token una sola vez. Sin --puede-subir es de solo lectura: con él
@@ -38,6 +43,11 @@ Administración:
   token lista
 
 Los sujetos y las áreas se indican con su identificador, que aparece en las listas.";
+
+/// Quien la marca puede creer que ya hace algo. Se quita cuando alguna regla la use.
+const AVISO_RESTRINGIDA: &str = "\
+Aviso: «restringida» todavía no protege nada; solo queda anotada. Ven el área quienes la tengan
+asignada. Para que ninguna IA externa la lea, usa --solo-ia-local.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -102,6 +112,19 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
             };
             println!("{}", conectar().await?.crear_area(nueva).await?);
             eprintln!("Área creada.");
+            if restringida {
+                eprintln!("{AVISO_RESTRINGIDA}");
+            }
+        }
+        ["area", "cambiar", area, resto @ ..] => {
+            let area = identificador(area)?;
+            let cambios = cambios_de_area(resto)?;
+            let avisar = cambios.restringida == Some(true);
+            conectar().await?.cambiar_area(area, cambios).await?;
+            eprintln!("Área corregida.");
+            if avisar {
+                eprintln!("{AVISO_RESTRINGIDA}");
+            }
         }
         ["area", "asignar", sujeto, area, resto @ ..] => {
             let [responsable] = opciones(resto, ["--responsable"])?;
@@ -135,6 +158,14 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
                 .await?;
             println!("{id}");
             eprintln!("IA {} creada.", if local { "local" } else { "externa" });
+        }
+        ["sujeto", "baja", sujeto] => {
+            let sujeto = identificador(sujeto)?;
+            let baja = conectar().await?.dar_de_baja(sujeto).await?;
+            eprintln!(
+                "Baja hecha. Tokens revocados: {}. Áreas quitadas: {}.",
+                baja.tokens, baja.areas
+            );
         }
         ["token", "crear", sujeto, "--dias", dias, resto @ ..] => {
             let [puede_subir] = opciones(resto, ["--puede-subir"])?;
@@ -176,6 +207,31 @@ fn opciones<const N: usize>(dadas: &[&str], conocidas: [&str; N]) -> anyhow::Res
         return no_reconocido();
     }
     Ok(conocidas.map(|conocida| dadas.contains(&conocida)))
+}
+
+/// Al menos una marca con su valor, cada una una sola vez.
+fn cambios_de_area(dadas: &[&str]) -> anyhow::Result<CambiosDeArea> {
+    let mut cambios = CambiosDeArea::default();
+    let (pares, sobra) = dadas.as_chunks::<2>();
+    if pares.is_empty() || !sobra.is_empty() {
+        return no_reconocido();
+    }
+    for [opcion, valor] in pares {
+        let marca = match *opcion {
+            "--restringida" => &mut cambios.restringida,
+            "--solo-ia-local" => &mut cambios.solo_ia_local,
+            _ => return no_reconocido(),
+        };
+        let valor = match *valor {
+            "si" | "sí" => true,
+            "no" => false,
+            _ => return no_reconocido(),
+        };
+        if marca.replace(valor).is_some() {
+            return no_reconocido();
+        }
+    }
+    Ok(cambios)
 }
 
 /// El error no repite el valor: es fácil pegar aquí el token en vez de su identificador.
