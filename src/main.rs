@@ -31,10 +31,14 @@ Administración:
   area quitar <sujeto> <área>
   area lista
   sujeto persona <nombre>
-  sujeto ia <nombre> [--local]
-      Sin --local, la IA se trata como externa
+  sujeto ia <nombre> [--local] [--persona <persona>]
+      Sin --local, la IA se trata como externa. Con --persona va a su nombre: solo cuenta
+      con las áreas que se le asignen y que esa persona también tenga
+  sujeto ligar <ia> <persona>
+      Pone a nombre de esa persona una IA que ya existe
   sujeto baja <sujeto>
-      Revoca todos sus tokens y le quita todas sus áreas. Lo que subió se conserva
+      Revoca todos sus tokens y los de las IA a su nombre, y le quita todas sus áreas.
+      Lo que subió se conserva
   sujeto lista
   token crear <sujeto> --dias <número> [--puede-subir]
       Muestra el token una sola vez. Sin --puede-subir es de solo lectura: con él
@@ -151,13 +155,19 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
             eprintln!("Persona creada.");
         }
         ["sujeto", "ia", nombre, resto @ ..] => {
-            let [local] = opciones(resto, ["--local"])?;
+            let (persona, resto) = a_nombre_de(resto)?;
+            let [local] = opciones(&resto, ["--local"])?;
             let id = conectar()
                 .await?
-                .crear_sujeto(nombre, NuevoSujeto::Ia { local })
+                .crear_sujeto(nombre, NuevoSujeto::Ia { local, persona })
                 .await?;
             println!("{id}");
             eprintln!("IA {} creada.", if local { "local" } else { "externa" });
+        }
+        ["sujeto", "ligar", ia, persona] => {
+            let (ia, persona) = (identificador(ia)?, identificador(persona)?);
+            conectar().await?.ligar(ia, persona).await?;
+            eprintln!("La IA quedó a nombre de esa persona.");
         }
         ["sujeto", "baja", sujeto] => {
             let sujeto = identificador(sujeto)?;
@@ -207,6 +217,20 @@ fn opciones<const N: usize>(dadas: &[&str], conocidas: [&str; N]) -> anyhow::Res
         return no_reconocido();
     }
     Ok(conocidas.map(|conocida| dadas.contains(&conocida)))
+}
+
+/// La persona de `--persona`, si se dio, y las demás opciones.
+fn a_nombre_de<'a>(dadas: &[&'a str]) -> anyhow::Result<(Option<Uuid>, Vec<&'a str>)> {
+    let mut resto = dadas.to_vec();
+    let Some(lugar) = resto.iter().position(|dada| *dada == "--persona") else {
+        return Ok((None, resto));
+    };
+    if lugar + 1 == resto.len() {
+        return no_reconocido();
+    }
+    let persona = identificador(resto[lugar + 1])?;
+    resto.drain(lugar..=lugar + 1);
+    Ok((Some(persona), resto))
 }
 
 /// Al menos una marca con su valor, cada una una sola vez.

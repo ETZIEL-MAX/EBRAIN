@@ -427,6 +427,24 @@ pub async fn ia(b: &BasePrueba, nombre: &str, externa: bool, areas: &[Uuid]) -> 
     id
 }
 
+/// Una IA a nombre de esa persona.
+pub async fn ia_de(
+    b: &BasePrueba,
+    nombre: &str,
+    externa: bool,
+    persona: Uuid,
+    areas: &[Uuid],
+) -> Uuid {
+    let id = ia(b, nombre, externa, areas).await;
+    sqlx::query("UPDATE sujetos SET a_nombre_de = $2 WHERE id = $1")
+        .bind(id)
+        .bind(persona)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    id
+}
+
 pub async fn dar_area(b: &BasePrueba, sujeto: Uuid, area: Uuid, rol: &str) {
     sqlx::query("INSERT INTO sujeto_areas (sujeto_id, area_id, rol) VALUES ($1, $2, $3)")
         .bind(sujeto)

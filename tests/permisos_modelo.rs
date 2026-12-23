@@ -53,6 +53,8 @@ struct Sujeto {
     dueno: bool,
     persona: bool,
     externo: bool,
+    /// Si es una IA a nombre de alguien, su lugar en la lista de sujetos.
+    a_nombre_de: Option<usize>,
     /// Sus áreas, y si es responsable de cada una.
     areas: BTreeMap<Uuid, bool>,
 }
@@ -85,7 +87,8 @@ struct Mundo {
 
 impl Mundo {
     /// El dueño ve todo. Los demás, lo publicado en alguna de sus áreas y lo propio por revisar.
-    /// Una IA externa, nada que tenga un área «solo IA local».
+    /// Una IA externa, nada que tenga un área «solo IA local». Una IA a nombre de alguien, solo por
+    /// las áreas que esa persona también tiene; el dueño cuenta como si las tuviera todas.
     fn ve(&self, s: &Sujeto, d: &Doc) -> bool {
         if s.dueno {
             return true;
@@ -94,7 +97,11 @@ impl Mundo {
             return false;
         }
         match d.estado {
-            "listo" => d.areas.iter().any(|area| s.areas.contains_key(area)),
+            "listo" => d.areas.iter().any(|area| {
+                let tambien = s.a_nombre_de.map(|i| &self.sujetos[i]);
+                s.areas.contains_key(area)
+                    && tambien.is_none_or(|p| p.dueno || p.areas.contains_key(area))
+            }),
             "por_revisar" => d.subido_por == s.id,
             _ => false,
         }
@@ -212,7 +219,7 @@ async fn base_amplia() -> BasePrueba {
 
 /// Áreas, sujetos y documentos, todavía sin repartir.
 async fn mundo(b: &BasePrueba) -> Mundo {
-    let mut sujetos = Vec::new();
+    let mut sujetos: Vec<Sujeto> = Vec::new();
     for i in 0..=PERSONAS + IAS {
         let persona = i <= PERSONAS;
         let externo = !persona && i % 2 == 1;
@@ -228,16 +235,23 @@ async fn mundo(b: &BasePrueba) -> Mundo {
             dueno: i == 0,
             persona,
             externo,
+            // Dos de una misma persona, una del dueño, una de otra persona y una de nadie.
+            a_nombre_de: [Some(1), Some(1), Some(0), Some(2), None]
+                .get(i.wrapping_sub(PERSONAS + 1))
+                .copied()
+                .flatten(),
             areas: BTreeMap::new(),
         };
         sqlx::query(
-            "INSERT INTO sujetos (id, tipo, nombre, es_dueno, externo) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO sujetos (id, tipo, nombre, es_dueno, externo, a_nombre_de)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(s.id)
         .bind(tipo)
         .bind(&s.nombre)
         .bind(s.dueno)
         .bind(s.externo)
+        .bind(s.a_nombre_de.map(|i| sujetos[i].id))
         .execute(&b.propietario)
         .await
         .unwrap();
@@ -847,11 +861,18 @@ async fn el_modelo_nota_cada_regla_rota() {
             Rota::Tablas,
         ),
         (
-            "docs_visibles",
-            "sa.sujeto_id = sujeto_actual() AND",
-            "",
+            "mis_areas",
+            "sa.sujeto_id = sujeto_actual()",
+            "true",
             Rota::Tablas,
         ),
+        (
+            "mis_areas",
+            "suya.area_id = sa.area_id",
+            "true",
+            Rota::Tablas,
+        ),
+        ("mis_areas", "persona.es_dueno", "false", Rota::Tablas),
         (
             "fragmento_para_abrir",
             "AND d.estado <> 'papelera'",
@@ -898,11 +919,19 @@ async fn el_modelo_nota_cada_regla_rota() {
             .unwrap();
         assert!(original.contains(regla), "{funcion} ya no dice «{regla}»");
         cambiar(&b, &original.replace(regla, rota)).await;
-        let notadas = match donde {
-            Rota::Tablas => comparar_tablas(&b, &m).await,
-            Rota::Rutas => comparar_rutas(&m, &clientes).await,
-            Rota::Acciones => comparar_acciones(&b, &m, &mut azar).await,
-        };
+        // No todo reparto tiene un caso que muestre cada regla.
+        let mut notadas = Vec::new();
+        for _ in 0..6 {
+            notadas = match donde {
+                Rota::Tablas => comparar_tablas(&b, &m).await,
+                Rota::Rutas => comparar_rutas(&m, &clientes).await,
+                Rota::Acciones => comparar_acciones(&b, &m, &mut azar).await,
+            };
+            if !notadas.is_empty() {
+                break;
+            }
+            repartir(&b, &mut m, &mut azar).await;
+        }
         cambiar(&b, &original).await;
         assert!(
             !notadas.is_empty(),

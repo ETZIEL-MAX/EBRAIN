@@ -38,6 +38,8 @@ pub enum NuevoSujeto {
     /// `local` lo declara quien administra; el cerebro no puede comprobarlo.
     Ia {
         local: bool,
+        /// A nombre de quién va: nunca ve más que esa persona.
+        persona: Option<Uuid>,
     },
 }
 
@@ -100,19 +102,36 @@ impl Administracion {
 
     pub async fn crear_sujeto(&self, nombre: &str, nuevo: NuevoSujeto) -> anyhow::Result<Uuid> {
         let nombre = limpiar_nombre(nombre)?;
-        let (tipo, externo) = match nuevo {
-            NuevoSujeto::Persona => ("persona", false),
-            NuevoSujeto::Ia { local } => ("ia", !local),
+        let (tipo, externo, a_nombre_de) = match nuevo {
+            NuevoSujeto::Persona => ("persona", false, None),
+            NuevoSujeto::Ia { local, persona } => ("ia", !local, persona),
         };
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO sujetos (id, tipo, nombre, externo) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(tipo)
-            .bind(nombre)
-            .bind(externo)
-            .execute(&self.gestor)
-            .await?;
+        sqlx::query(
+            "INSERT INTO sujetos (id, tipo, nombre, externo, a_nombre_de)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id)
+        .bind(tipo)
+        .bind(nombre)
+        .bind(externo)
+        .bind(a_nombre_de)
+        .execute(&self.gestor)
+        .await
+        .map_err(explicar)?;
         Ok(id)
+    }
+
+    /// Desde la siguiente consulta, la IA nunca ve más que esa persona.
+    pub async fn ligar(&self, ia: Uuid, persona: Uuid) -> anyhow::Result<()> {
+        let cambio = sqlx::query("UPDATE sujetos SET a_nombre_de = $2 WHERE id = $1")
+            .bind(ia)
+            .bind(persona)
+            .execute(&self.gestor)
+            .await
+            .map_err(explicar)?;
+        ensure!(cambio.rows_affected() == 1, "no existe ese sujeto");
+        Ok(())
     }
 
     pub async fn crear_area(&self, nueva: NuevaArea<'_>) -> anyhow::Result<Uuid> {
@@ -147,8 +166,8 @@ impl Administracion {
         Ok(())
     }
 
-    /// Revoca todos sus tokens y le quita todas sus áreas. Conserva al sujeto, porque lo que
-    /// subió sigue a su nombre.
+    /// Revoca todos sus tokens y los de las IA a su nombre, y le quita todas sus áreas. Conserva
+    /// al sujeto, porque lo que subió sigue a su nombre.
     pub async fn dar_de_baja(&self, sujeto: Uuid) -> anyhow::Result<Baja> {
         let mut tx = self.gestor.begin().await?;
         // Espera a quien le esté dando un token o un área en este momento, para alcanzarlo.
@@ -161,12 +180,19 @@ impl Administracion {
             !es_dueno.context("no existe ese sujeto")?,
             "al dueño no se le puede dar de baja; revoca sus tokens con «cerebro token revocar»"
         );
-        let tokens =
-            sqlx::query("UPDATE tokens SET revocado = true WHERE sujeto_id = $1 AND NOT revocado")
-                .bind(sujeto)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+        sqlx::query("SELECT FROM sujetos WHERE a_nombre_de = $1 ORDER BY id FOR UPDATE")
+            .bind(sujeto)
+            .execute(&mut *tx)
+            .await?;
+        let tokens = sqlx::query(
+            "UPDATE tokens SET revocado = true
+             WHERE NOT revocado
+               AND sujeto_id IN (SELECT id FROM sujetos WHERE id = $1 OR a_nombre_de = $1)",
+        )
+        .bind(sujeto)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         let areas = sqlx::query("DELETE FROM sujeto_areas WHERE sujeto_id = $1")
             .bind(sujeto)
             .execute(&mut *tx)
@@ -258,11 +284,14 @@ impl Administracion {
                                  WHEN s.tipo = 'persona' THEN 'persona'
                                  WHEN s.externo THEN 'IA externa'
                                  ELSE 'IA local' END,
-                            string_agg(format('%s (%s)', a.nombre, sa.rol), ', ' ORDER BY a.nombre))
+                            'a nombre de ' || p.nombre,
+                            string_agg(format('%s (%s)', a.nombre, sa.rol), ', ' ORDER BY a.nombre)
+                                FILTER (WHERE a.id IS NOT NULL))
                  FROM sujetos s
+                 LEFT JOIN sujetos p ON p.id = s.a_nombre_de
                  LEFT JOIN sujeto_areas sa ON sa.sujeto_id = s.id
                  LEFT JOIN areas a ON a.id = sa.area_id
-                 GROUP BY s.id ORDER BY s.nombre, s.id"
+                 GROUP BY s.id, p.id ORDER BY s.nombre, s.id"
             }
             Lista::Tokens => {
                 "SELECT concat_ws(E'\\t', t.id, s.id, s.nombre,
@@ -294,6 +323,9 @@ fn explicar(error: sqlx::Error) -> anyhow::Error {
             anyhow!("no existe ese sujeto")
         }
         Some("sujeto_areas_area_id_fkey") => anyhow!("no existe esa área"),
+        Some("sujetos_a_nombre_de_fkey") => anyhow!("no existe esa persona"),
+        Some("solo_ia_a_nombre_de") => anyhow!("solo una IA puede ir a nombre de alguien"),
+        Some("a_nombre_de_persona") => anyhow!("una IA solo puede ir a nombre de una persona"),
         _ => error.into(),
     }
 }

@@ -412,6 +412,43 @@ async fn una_copia_que_no_se_ve_no_cuenta_como_repetida() {
     }
 }
 
+/// La IA conserva el área asignada, pero la persona a cuyo nombre está ya no la tiene.
+#[tokio::test]
+async fn subir_con_ia_ligada_no_publica_en_area_que_la_persona_perdio() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let suya = comun::ia_de(&b, "suya", false, e.luis_ventas, &[e.ventas]).await;
+    dar_tokens(&b).await;
+    let suya = sesion_de_ia(suya);
+    let publicada = subir_texto(&c, &sesion(e.ana_ventas), "Precios", TEXTO, Some(e.ventas))
+        .await
+        .unwrap();
+    for area in [Some(e.ventas), None] {
+        let subida = subir_texto(&c, &suya, "Precios", TEXTO, area)
+            .await
+            .unwrap();
+        assert!(subida.repetido);
+        assert_eq!(subida.documento, publicada.documento);
+    }
+
+    sqlx::query("DELETE FROM sujeto_areas WHERE sujeto_id = $1")
+        .bind(e.luis_ventas)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+
+    // Ni se publica ni se le dice que ya existía.
+    let subida = subir_texto(&c, &suya, "Precios", TEXTO, Some(e.ventas))
+        .await
+        .unwrap();
+    assert!(!subida.repetido);
+    assert_eq!(
+        como_esta(&b, subida.documento).await,
+        queda("por_revisar", [])
+    );
+}
+
 #[tokio::test]
 async fn lo_que_esta_en_la_papelera_no_cuenta_como_repetido() {
     let b = base_de_prueba().await;

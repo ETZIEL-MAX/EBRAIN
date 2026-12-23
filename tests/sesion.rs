@@ -313,8 +313,20 @@ async fn ia_nueva_es_externa() {
     let admin = administracion(&b).await;
 
     for (nuevo, esperado) in [
-        (NuevoSujeto::Ia { local: false }, ("ia", true, false)),
-        (NuevoSujeto::Ia { local: true }, ("ia", false, false)),
+        (
+            NuevoSujeto::Ia {
+                local: false,
+                persona: None,
+            },
+            ("ia", true, false),
+        ),
+        (
+            NuevoSujeto::Ia {
+                local: true,
+                persona: None,
+            },
+            ("ia", false, false),
+        ),
         (NuevoSujeto::Persona, ("persona", false, false)),
     ] {
         let id = admin.crear_sujeto("Nuevo", nuevo).await.unwrap();
@@ -640,6 +652,77 @@ async fn dar_de_baja_quita_todos_sus_tokens_y_areas() {
     // Repetirlo no falla: lo que se pide ya está hecho.
     let (_, avisos) = salida_y_avisos(&b, &["sujeto", "baja", &ana]);
     assert!(avisos.contains("Tokens revocados: 0"), "{avisos}");
+}
+
+#[tokio::test]
+async fn ligar_exige_ia_y_persona() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let [ana, luis, ia, nadie] =
+        [e.ana_ventas, e.luis_ventas, e.ia_ventas, Uuid::new_v4()].map(|id| id.to_string());
+
+    let (_, avisos) = salida_y_avisos(&b, &["sujeto", "ligar", &ia, &ana]);
+    assert!(avisos.contains("a nombre de"), "{avisos}");
+    let (nueva, _) = salida_y_avisos(
+        &b,
+        &["sujeto", "ia", "Asistente", "--local", "--persona", &luis],
+    );
+    let (lista, _) = salida_y_avisos(&b, &["sujeto", "lista"]);
+    let renglon = |id: &str| lista.lines().find(|r| r.starts_with(id)).unwrap();
+    assert!(renglon(&ia).contains("IA externa\ta nombre de ana_ventas"));
+    assert!(renglon(nueva.trim()).ends_with("IA local\ta nombre de luis_ventas"));
+
+    for (argumentos, esperado) in [
+        (["sujeto", "ligar", &ana, &luis], "solo una IA"),
+        (["sujeto", "ligar", &ia, nueva.trim()], "de una persona"),
+        (["sujeto", "ligar", &ia, &nadie], "no existe esa persona"),
+        (["sujeto", "ligar", &nadie, &ana], "no existe ese sujeto"),
+    ] {
+        let error = error_de(&b, &argumentos);
+        assert!(error.contains(esperado), "{argumentos:?}: {error}");
+    }
+    let error = error_de(&b, &["sujeto", "ia", "X", "--persona", &nadie]);
+    assert!(error.contains("no existe esa persona"), "{error}");
+    for mal in [
+        &["sujeto", "ia", "X", "--persona"][..],
+        &["sujeto", "ia", "X", "--persona", &ana, "--persona", &luis],
+        &["sujeto", "persona", "X", "--persona", &ana],
+    ] {
+        assert!(error_de(&b, mal).contains("comando no reconocido"));
+    }
+    let (despues, _) = salida_y_avisos(&b, &["sujeto", "lista"]);
+    assert_eq!(despues, lista);
+}
+
+/// Las IA de quien se va dejan de entrar. Las áreas de la IA se conservan por si se liga a otra
+/// persona, pero sus tokens ya no sirven.
+#[tokio::test]
+async fn la_baja_de_una_persona_revoca_los_tokens_de_sus_ia() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let admin = administracion(&b).await;
+    salida(
+        &b,
+        &[
+            "sujeto",
+            "ligar",
+            &e.ia_ventas.to_string(),
+            &e.ana_ventas.to_string(),
+        ],
+    );
+    let ajena = comun::ia_de(&b, "ajena", true, e.luis_ventas, &[e.ventas]).await;
+    let mut tokens = Vec::new();
+    for quien in [e.ana_ventas, e.ia_ventas, ajena] {
+        tokens.push(admin.crear_token(quien, 30, false).await.unwrap().texto);
+    }
+
+    let (_, avisos) = salida_y_avisos(&b, &["sujeto", "baja", &e.ana_ventas.to_string()]);
+
+    assert!(avisos.contains("Tokens revocados: 2"), "{avisos}");
+    assert!(avisos.contains("Áreas quitadas: 1"), "{avisos}");
+    for (token, sirve) in tokens.iter().zip([false, false, true]) {
+        assert_eq!(sesion::validar(&b.bases, token).await.is_ok(), sirve);
+    }
 }
 
 /// Sin dueño nadie podría revisar, mover ni restaurar documentos.

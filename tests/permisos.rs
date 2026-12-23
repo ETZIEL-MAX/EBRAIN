@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cerebro::config::Usuario;
 use cerebro::db::Bases;
-use comun::{BasePrueba, Documento, base_de_prueba, empresa, ia};
+use comun::{BasePrueba, Documento, base_de_prueba, dar_area, empresa, ia, ia_de};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -857,6 +857,124 @@ async fn sin_sujeto_no_se_cambia_ningun_documento() {
         }
     }
     assert_eq!(titulos(&b, e.dueno).await.len(), 4);
+}
+
+// IA a nombre de una persona
+
+/// Las siete tablas con contenido y la columna que dice de qué documento viene cada fila.
+const CONTENIDO: [(&str, &str); 7] = [
+    ("documentos", "id"),
+    ("versiones", "documento_id"),
+    ("fragmentos", "documento_id"),
+    ("menciones", "documento_id"),
+    ("pruebas", "documento_id"),
+    ("nodos", "id"),
+    ("conexiones", "id"),
+];
+
+async fn todo_lo_que_ve(b: &BasePrueba, sujeto: Uuid) -> Vec<BTreeSet<Uuid>> {
+    let mut todo = Vec::new();
+    for (tabla, columna) in CONTENIDO {
+        todo.push(ve(b, sujeto, columna, tabla).await);
+    }
+    todo
+}
+
+#[tokio::test]
+async fn ia_ligada_no_ve_mas_que_su_persona() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let suya = ia_de(&b, "suya", false, e.luis_ventas, &[e.ventas, e.nominas]).await;
+    // Al revés tampoco: lo que tiene la persona y la IA no, la IA no lo ve.
+    let corta = ia_de(&b, "corta", false, e.luis_ventas, &[e.compras]).await;
+
+    let de_luis = todo_lo_que_ve(&b, e.luis_ventas).await;
+    assert!(de_luis.iter().all(|vistos| !vistos.is_empty()));
+    assert_eq!(todo_lo_que_ve(&b, suya).await, de_luis);
+    assert!(!de_luis[0].contains(&e.sueldos.id));
+    let nada = todo_lo_que_ve(&b, corta).await;
+    assert!(nada.iter().all(BTreeSet::is_empty), "{nada:?}");
+}
+
+#[tokio::test]
+async fn quitar_area_a_la_persona_se_la_quita_a_su_ia() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let suya = ia_de(&b, "suya", true, e.luis_ventas, &[e.ventas]).await;
+    assert_eq!(titulos(&b, suya).await, ["Cotización Norte"]);
+
+    sqlx::query("DELETE FROM sujeto_areas WHERE sujeto_id = $1")
+        .bind(e.luis_ventas)
+        .execute(&b.propietario)
+        .await
+        .unwrap();
+    assert!(titulos(&b, suya).await.is_empty());
+
+    dar_area(&b, e.luis_ventas, e.ventas, "lector").await;
+    assert_eq!(titulos(&b, suya).await, ["Cotización Norte"]);
+}
+
+/// El dueño no tiene áreas asignadas porque ve todo; su IA ve solo las que se le den a ella.
+#[tokio::test]
+async fn ia_del_dueno_ve_solo_las_areas_de_la_ia() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let suya = ia_de(&b, "suya", false, e.dueno, &[e.compras]).await;
+    let sin_areas = ia_de(&b, "sin_areas", false, e.dueno, &[]).await;
+
+    assert_eq!(titulos(&b, suya).await, ["Factura Acero"]);
+    assert!(titulos(&b, sin_areas).await.is_empty());
+}
+
+#[tokio::test]
+async fn ia_ligada_externa_no_ve_solo_ia_local() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    dar_area(&b, e.luis_ventas, e.nominas, "lector").await;
+    let areas = [e.ventas, e.nominas];
+    let externa = ia_de(&b, "externa", true, e.luis_ventas, &areas).await;
+    let local = ia_de(&b, "local", false, e.luis_ventas, &areas).await;
+    let del_dueno = ia_de(&b, "del_dueno", true, e.dueno, &areas).await;
+
+    assert_eq!(titulos(&b, externa).await, ["Cotización Norte"]);
+    assert_eq!(titulos(&b, del_dueno).await, ["Cotización Norte"]);
+    assert_eq!(
+        titulos(&b, local).await,
+        ["Cotización Norte", "Plan de comisiones", "Sueldos"]
+    );
+}
+
+#[tokio::test]
+async fn ia_sin_persona_no_cambia() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let libre = ia(&b, "libre", false, &[e.compras, e.nominas]).await;
+    assert_eq!(
+        titulos(&b, libre).await,
+        ["Factura Acero", "Plan de comisiones", "Sueldos"]
+    );
+}
+
+/// Lo comprueba la base, no solo el comando.
+#[tokio::test]
+async fn solo_una_ia_va_a_nombre_y_solo_de_una_persona() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let otra = ia(&b, "otra", false, &[]).await;
+    for (quien, de, esperado) in [
+        (e.ana_ventas, e.luis_ventas, "23514"),
+        (e.dueno, e.luis_ventas, "23514"),
+        (e.ia_ventas, otra, "23514"),
+        (e.ia_ventas, e.ia_ventas, "23514"),
+        (e.ia_ventas, Uuid::new_v4(), "23503"),
+    ] {
+        let resultado = sqlx::query("UPDATE sujetos SET a_nombre_de = $2 WHERE id = $1")
+            .bind(quien)
+            .bind(de)
+            .execute(&b.propietario)
+            .await;
+        assert_eq!(codigo(resultado).as_deref(), Some(esperado));
+    }
 }
 
 /// Una función con los permisos de su dueño no debe obedecer al `search_path` ajeno.
