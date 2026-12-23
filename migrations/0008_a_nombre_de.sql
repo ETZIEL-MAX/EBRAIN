@@ -26,8 +26,9 @@ CREATE TRIGGER exigir_persona BEFORE INSERT OR UPDATE ON sujetos
 -- se queda con las de ella.
 CREATE FUNCTION mis_areas() RETURNS SETOF uuid
     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
-    -- Sin esto se calcula para mil áreas, y conviene otro plan.
-    ROWS 5
+    -- Sin esto se calcula para mil áreas. Con más de una, PostgreSQL recorre todos los documentos
+    -- en lugar de ir por los de cada área, que es más rápido aunque se tengan ocho.
+    ROWS 1
     AS $$
         SELECT sa.area_id
         FROM sujeto_areas sa

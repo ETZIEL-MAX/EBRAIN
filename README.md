@@ -55,7 +55,8 @@ docker compose run --rm admin token crear <sujeto> --dias 90 --puede-subir
   documento ya publicado y restaura de la papelera.
 - **`--solo-ia-local`** impide que una IA de internet lea esa área. Un documento que esté en esa
   área y en otra tampoco se le muestra.
-- **El token se muestra una sola vez.** Sin `--puede-subir` solo sirve para leer.
+- **El token se muestra una sola vez.** Sin `--puede-subir` solo sirve para leer y para el
+  contexto propio.
 - **Alguien se va:** `sujeto baja <sujeto>` revoca sus tokens y los de las IA a su nombre, y le
   quita sus áreas. Lo que subió se conserva. Su contexto se cierra aparte.
 - `area lista`, `sujeto lista` y `token lista` muestran lo que hay.
@@ -71,6 +72,9 @@ sesión, de programa o de proveedor. Cómo ponerlas a su nombre está en
   versiones anteriores se conservan.
 - **No salta permisos.** Un apunte que salió de un documento deja de entregarse a quien ya no puede
   ver ese documento, y nada de un área «solo IA local» llega a una IA de internet.
+- **Lo que lee una IA limita lo que anota.** Si leyó algo de un área «solo IA local», incluso en el
+  contexto, su apunte no llega a las IA de internet. La respuesta lo dice con `"limitado": true`, y la
+  persona puede quitar el límite al corregirlo.
 - **Quien es dueño puede leerlo**, y cada lectura queda registrada. **Avísalo a tu equipo antes de
   empezar.** El archivo también lo dice arriba. Nadie más lo lee.
 
@@ -83,10 +87,25 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/contexto/histor
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/contexto/apuntes/<apunte>/retirar
 ```
 
-La primera descarga el tuyo; la segunda da los apuntes con su identificador. También se puede
-`/restaurar`, y `/corregir` mandando `{"texto": "…"}`.
+La primera descarga el tuyo; la segunda da los apuntes con su identificador. Para deshacer lo último,
+`/restaurar`. Para corregir, en Ubuntu:
 
-Con el token del dueño:
+```bash
+curl -X POST "http://127.0.0.1:8090/api/contexto/apuntes/<apunte>/corregir" \
+     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"texto": "Prefiere las tablas con el total arriba", "sin_limites": true}'
+```
+
+En Windows, con PowerShell:
+
+```powershell
+$cuerpo = @{ texto = "Prefiere las tablas con el total arriba"; sin_limites = $true } | ConvertTo-Json
+Invoke-RestMethod -Method Post "http://127.0.0.1:8090/api/contexto/apuntes/<apunte>/corregir" -Headers @{ Authorization = "Bearer $token" } -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo))
+```
+
+Sin `sin_limites`, conserva los que tenía.
+
+Con el token del dueño, que para cerrar y reabrir necesita `--puede-subir`:
 
 | Qué | Cómo |
 |---|---|
@@ -216,8 +235,9 @@ del respaldo en esta carpeta.
    ```
 
 3. **Revisa `token lista` y `sujeto lista` antes de volver a publicarlo.** Un respaldo trae los
-   permisos de ese día: vuelven los tokens revocados después, si no han vencido, y las áreas que ya
-   habías quitado.
+   permisos de ese día: vuelven los tokens revocados después, si no han vencido, las áreas que ya
+   habías quitado y la persona a cuyo nombre iba cada IA. También se reabren los contextos que
+   cerraste después.
 
 4. Cuando compruebes que todo está bien, borra lo que sobra:
 

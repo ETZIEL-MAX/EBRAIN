@@ -388,6 +388,8 @@ async fn agregar_apunte(
 #[derive(Deserialize)]
 struct Correccion {
     texto: String,
+    #[serde(default)]
+    sin_limites: bool,
 }
 
 async fn corregir_apunte(
@@ -397,8 +399,8 @@ async fn corregir_apunte(
     peticion: Request,
 ) -> Result<(StatusCode, Json<Value>), ErrorApi> {
     let id = identificador(id)?;
-    let Correccion { texto } = cuerpo(&contexto, peticion).await?;
-    let correccion = apuntes::corregir(&contexto, &sesion, id, &texto);
+    let Correccion { texto, sin_limites } = cuerpo(&contexto, peticion).await?;
+    let correccion = apuntes::corregir(&contexto, &sesion, id, &texto, sin_limites);
     let nuevo = a_paso(contexto.paso, correccion).await?;
     sesion.notas().dato("apunte", nuevo.to_string());
     Ok((StatusCode::CREATED, Json(json!({ "apunte": nuevo }))))

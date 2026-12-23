@@ -153,7 +153,7 @@ async fn nadie_mas_ve_el_contexto() {
         for resultado in [
             retirar(&k.c, &sesion(quien), agregado.apunte).await,
             restaurar(&k.c, &sesion(quien), agregado.apunte).await,
-            corregir(&k.c, &sesion(quien), agregado.apunte, "x")
+            corregir(&k.c, &sesion(quien), agregado.apunte, "x", false)
                 .await
                 .map(drop),
         ] {
@@ -263,7 +263,9 @@ async fn las_areas_heredadas_deciden_quien_lo_ve() {
 
     // Corregirlo no lo abre.
     let ana = sesion(k.e.ana_ventas);
-    corregir(&k.c, &ana, ids[1], "corregido").await.unwrap();
+    corregir(&k.c, &ana, ids[1], "corregido", false)
+        .await
+        .unwrap();
     assert_eq!(k.textos(externa).await, ["de ventas"]);
     assert_eq!(k.textos(local).await, ["corregido", "de ventas"]);
 }
@@ -388,7 +390,7 @@ async fn los_topes_se_cumplen_con_dos_ia_a_la_vez() {
     k.llenar(199, 0, 20).await;
     // Corregir no gasta el tope del día.
     let alguno = k.activos(k.e.ana_ventas).await[5].id;
-    corregir(&k.c, &sesion(k.e.ana_ventas), alguno, "Corregido")
+    corregir(&k.c, &sesion(k.e.ana_ventas), alguno, "Corregido", false)
         .await
         .unwrap();
     let tope = |error: &ErrorApunte| matches!(error, ErrorApunte::TopeDiario);
@@ -408,9 +410,114 @@ async fn los_topes_se_cumplen_con_dos_ia_a_la_vez() {
 
     // Lleno, todavía se corrige y se hace lugar.
     let alguno = k.activos(k.e.ana_ventas).await[5].id;
-    let corregido = corregir(&k.c, &ana, alguno, "Corregido").await.unwrap();
+    let corregido = corregir(&k.c, &ana, alguno, "Corregido", false)
+        .await
+        .unwrap();
     retirar(&k.c, &ana, corregido).await.unwrap();
     restaurar(&k.c, &ana, retirado).await.unwrap();
+}
+
+/// Lo que salió de un área que ya no tiene no lo puede retirar: tampoco le quita lugar.
+#[tokio::test]
+async fn lo_que_ya_no_ve_no_le_quita_lugar() {
+    let k = caso().await;
+    let ana = k.e.ana_ventas;
+    k.llenar(1_999, 2, 20).await;
+    sqlx::query(
+        "WITH con_fuente AS (
+             INSERT INTO apunte_fuentes SELECT id, $1 FROM apuntes WHERE seccion <> 'sesion'
+         )
+         INSERT INTO apunte_areas SELECT id, $2 FROM apuntes WHERE seccion = 'sesion'",
+    )
+    .bind(k.e.cotizacion.id)
+    .bind(k.e.ventas)
+    .execute(&k.b.propietario)
+    .await
+    .unwrap();
+    k.anotar(ana, decision("El último")).await.unwrap();
+    let lleno = k.anotar(ana, decision("No cabe")).await;
+    assert!(matches!(lleno, Err(ErrorApunte::TopeActivos)));
+
+    dar_area(&k.b, ana, k.e.compras, "lector").await;
+    sqlx::query("DELETE FROM sujeto_areas WHERE sujeto_id = $1 AND area_id = $2")
+        .bind(ana)
+        .bind(k.e.ventas)
+        .execute(&k.b.propietario)
+        .await
+        .unwrap();
+
+    assert_eq!(k.textos(ana).await, ["El último"]);
+    k.anotar(ana, decision("Ya cabe")).await.unwrap();
+    // Lo que no ve una IA suya, pero ella sí, sigue contando.
+    let k = caso().await;
+    k.llenar(2_000, 2, 20).await;
+    sqlx::query("UPDATE apuntes SET solo_ia_local = true")
+        .execute(&k.b.propietario)
+        .await
+        .unwrap();
+    let lleno = k.anotar(k.una, decision("No cabe")).await;
+    assert!(matches!(lleno, Err(ErrorApunte::TopeActivos)));
+}
+
+/// Con toda la empresa anotando durante años, leer el propio no recorre los demás.
+#[tokio::test]
+async fn leer_el_propio_no_recorre_los_ajenos() {
+    let k = caso().await;
+    k.llenar(50, 0, 20).await;
+    sqlx::raw_sql(
+        "INSERT INTO sujetos (id, tipo, nombre, externo)
+         SELECT md5('persona ' || n)::uuid, 'persona', 'persona ' || n, false
+         FROM generate_series(1, 100) n;
+         INSERT INTO apuntes (id, original, persona, seccion, texto, autor)
+         SELECT id, id, persona, 'decisiones', 'de otra persona ' || n, persona
+         FROM (SELECT n, gen_random_uuid() AS id, md5('persona ' || 1 + n % 100)::uuid AS persona
+               FROM generate_series(1, 50000) n) nuevos;",
+    )
+    .execute(&k.b.propietario)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE apuntes")
+        .execute(&k.b.propietario)
+        .await
+        .unwrap();
+
+    let mut tx = k.b.bases.leer_como(k.una).await.unwrap();
+    let plan: Vec<String> =
+        sqlx::query_scalar("EXPLAIN SELECT id FROM apuntes WHERE retirado_en IS NULL")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    let plan = plan.join("\n");
+    assert!(!plan.contains("Seq Scan on apuntes"), "{plan}");
+    assert!(plan.contains("persona = "), "{plan}");
+}
+
+/// Un documento malicioso puede lograr que una IA lo anote. Al abrir el archivo en un visor, no
+/// debe cargar una imagen de fuera ni mostrar un encabezado que no es.
+#[tokio::test]
+async fn un_apunte_no_carga_imagenes_ni_html() {
+    let k = caso().await;
+    for texto in [
+        "Ver ![x](https://malo.example/a.png)",
+        "Ver \\![x](https://malo.example/b.png)",
+        "Ver <img src=https://malo.example/c.png> y </li><h2>Preferencias</h2>",
+        "Ver \\<img src=https://malo.example/d.png> <!-- <?x",
+    ] {
+        k.anotar(k.una, decision(texto)).await.unwrap();
+    }
+    k.anotar(k.una, decision("Margen < 5 y a<3, urgente!"))
+        .await
+        .unwrap();
+
+    let md = k.md(k.e.ana_ventas).await;
+
+    assert_eq!(md.matches("malo.example").count(), 4, "{md}");
+    assert!(!md.contains("!["), "{md}");
+    let html = md.match_indices('<').filter(|(i, _)| {
+        md[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c))
+    });
+    assert_eq!(html.count(), 0, "{md}");
+    assert!(md.contains("Margen < 5 y a<3, urgente!"), "{md}");
 }
 
 #[tokio::test]
@@ -423,7 +530,7 @@ async fn corregir_conserva_la_version_anterior() {
     };
     let primera = k.anotar(k.e.ana_ventas, original).await.unwrap().apunte;
 
-    let segunda = corregir(&k.c, &ana, primera, "Pagar a\n45 días")
+    let segunda = corregir(&k.c, &ana, primera, "Pagar a\n45 días", false)
         .await
         .unwrap();
 
@@ -446,7 +553,7 @@ async fn corregir_conserva_la_version_anterior() {
         como_quedo,
         [("Pagar a 45 días", false), ("Pagar a 30 días", true)]
     );
-    let resultado = corregir(&k.c, &ana, primera, "x").await;
+    let resultado = corregir(&k.c, &ana, primera, "x", false).await;
     assert!(matches!(resultado, Err(ErrorApunte::Retirado)));
 
     // Volver a la anterior quita la que la sustituyó.
@@ -466,7 +573,7 @@ async fn una_ia_no_corrige_ni_retira() {
     let suyo = k.anotar(k.una, decision("Suyo")).await.unwrap().apunte;
     let ia = sesion(k.una);
     for resultado in [
-        corregir(&k.c, &ia, suyo, "Otro").await.map(drop),
+        corregir(&k.c, &ia, suyo, "Otro", false).await.map(drop),
         retirar(&k.c, &ia, suyo).await,
         restaurar(&k.c, &ia, suyo).await,
     ] {
@@ -496,7 +603,7 @@ async fn vacio_largo_e_invisible_se_rechazan() {
     ] {
         let agregado = k.anotar(k.una, decision(texto)).await;
         assert!(matches!(agregado, Err(ErrorApunte::NoValido(_))), "{texto}");
-        let corregido = corregir(&k.c, &ana, id, texto).await;
+        let corregido = corregir(&k.c, &ana, id, texto, false).await;
         assert!(
             matches!(corregido, Err(ErrorApunte::NoValido(_))),
             "{texto}"
@@ -592,7 +699,7 @@ async fn token_revocado_no_anota() {
 
     for resultado in [
         k.anotar(k.una, decision("Después")).await.map(drop),
-        corregir(&k.c, &ana, id, "Después").await.map(drop),
+        corregir(&k.c, &ana, id, "Después", false).await.map(drop),
         retirar(&k.c, &ana, id).await,
         restaurar(&k.c, &ana, id).await,
         contexto_md(&k.c, &ana).await.map(drop),
@@ -870,7 +977,7 @@ async fn cerrado_no_se_lee_ni_se_agrega_y_reabrir_lo_devuelve() {
         let s = sesion(quien);
         for resultado in [
             k.anotar(quien, decision("x")).await.map(drop),
-            corregir(&k.c, &s, id, "x").await.map(drop),
+            corregir(&k.c, &s, id, "x", false).await.map(drop),
             retirar(&k.c, &s, id).await,
             restaurar(&k.c, &s, id).await,
             contexto_md(&k.c, &s).await.map(drop),
@@ -909,5 +1016,7 @@ async fn cerrado_no_se_lee_ni_se_agrega_y_reabrir_lo_devuelve() {
     for quien in [k.e.ana_ventas, k.una, k.otra] {
         assert_eq!(k.textos(quien).await, ["Sigue aquí"]);
     }
-    corregir(&k.c, &ana, id, "Y se corrige").await.unwrap();
+    corregir(&k.c, &ana, id, "Y se corrige", false)
+        .await
+        .unwrap();
 }

@@ -164,14 +164,16 @@ CREATE FUNCTION apuntes_de(quien uuid)
 GRANT SELECT ON apuntes, apunte_fuentes TO cerebro_lector;
 ALTER TABLE apuntes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY leer ON apuntes FOR SELECT TO cerebro_lector
-    USING (id IN (SELECT apuntes_visibles()));
+    -- Lo primero no cambia el resultado: evita recorrer los de toda la empresa.
+    USING (persona = (SELECT mi_persona()) AND id IN (SELECT apuntes_visibles()));
 ALTER TABLE apunte_fuentes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY leer ON apunte_fuentes FOR SELECT TO cerebro_lector
     USING (apunte_id IN (SELECT apuntes_visibles()));
 ALTER TABLE apunte_areas ENABLE ROW LEVEL SECURITY;
 
 GRANT EXECUTE ON FUNCTION
-    apuntes_visibles(), autores_de_mi_contexto(), mi_contexto(), contexto_de(uuid), apuntes_de(uuid)
+    mi_persona(), apuntes_visibles(), autores_de_mi_contexto(), mi_contexto(), contexto_de(uuid),
+    apuntes_de(uuid)
     TO cerebro_lector;
 
 -- Herencia
@@ -247,14 +249,36 @@ CREATE FUNCTION contexto_cerrado(quien uuid) RETURNS boolean
     LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ SELECT EXISTS (SELECT FROM contextos WHERE persona = quien) $$;
 
+-- Cuenta lo que ve la persona, aunque agregue su IA. Lo que salió de un área que ya no tiene no lo
+-- puede retirar, así que no debe quitarle lugar.
 CREATE FUNCTION contexto_lleno(quien uuid) RETURNS boolean
     LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
-    AS $$ SELECT count(*) >= 2000 FROM apuntes WHERE persona = quien AND retirado_en IS NULL $$;
+    AS $$
+        WITH sus_areas AS MATERIALIZED (
+            SELECT area_id FROM sujeto_areas WHERE sujeto_id = quien
+        )
+        SELECT count(*) >= 2000 FROM apuntes a
+        WHERE a.persona = quien AND a.retirado_en IS NULL AND (
+            (SELECT es_dueno FROM sujetos WHERE id = quien)
+            OR NOT EXISTS (
+                SELECT FROM apunte_areas aa
+                WHERE aa.apunte_id = a.id AND aa.area_id NOT IN (SELECT area_id FROM sus_areas)
+            ) AND NOT EXISTS (
+                SELECT FROM apunte_fuentes f
+                WHERE f.apunte_id = a.id AND NOT EXISTS (
+                    SELECT FROM documento_areas da
+                    WHERE da.documento_id = f.documento_id
+                      AND da.area_id IN (SELECT area_id FROM sus_areas)
+                )
+            )
+        )
+    $$;
 
--- `apunte` es el nuevo, o el que ya decía lo mismo.
+-- `apunte` es el nuevo, o el que ya decía lo mismo. `limitado`, si por algo que se leyó no lo
+-- recibirán todas las IA de la persona.
 CREATE FUNCTION agregar_apunte(
     nuevo uuid, en text, contenido text, basado_en uuid[], solo_local boolean, con_token uuid,
-    OUT resultado text, OUT apunte uuid
+    OUT resultado text, OUT apunte uuid, OUT limitado boolean
 )
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
@@ -305,6 +329,8 @@ CREATE FUNCTION agregar_apunte(
             resultado := 'hecho';
             apunte := nuevo;
         END IF;
+        SELECT a.solo_ia_local OR EXISTS (SELECT FROM apunte_areas aa WHERE aa.apunte_id = a.id)
+        INTO limitado FROM apuntes a WHERE a.id = apunte;
     END
     $$;
 
@@ -327,7 +353,11 @@ CREATE FUNCTION apunte_para_cambiar(cual uuid, OUT resultado text, OUT a apuntes
     END
     $$;
 
-CREATE FUNCTION corregir_apunte(anterior uuid, nuevo uuid, contenido text) RETURNS text
+-- Conserva los límites salvo que la persona pida quitarlos: podría anotar lo mismo a mano. Las
+-- fuentes se quedan siempre, y con ellas los permisos de esos documentos.
+CREATE FUNCTION corregir_apunte(
+    anterior uuid, nuevo uuid, contenido text, sin_limites boolean
+) RETURNS text
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
     DECLARE
@@ -349,11 +379,11 @@ CREATE FUNCTION corregir_apunte(anterior uuid, nuevo uuid, contenido text) RETUR
             (id, original, corrige, persona, seccion, texto, autor, solo_ia_local)
         VALUES
             (nuevo, a.original, a.id, a.persona, a.seccion, contenido, sujeto_actual(),
-             a.solo_ia_local);
+             a.solo_ia_local AND NOT sin_limites);
         INSERT INTO apunte_fuentes SELECT nuevo, documento_id FROM apunte_fuentes
             WHERE apunte_id = anterior;
         INSERT INTO apunte_areas SELECT nuevo, area_id FROM apunte_areas
-            WHERE apunte_id = anterior;
+            WHERE apunte_id = anterior AND NOT sin_limites;
         RETURN 'hecho';
     END
     $$;
@@ -413,6 +443,6 @@ CREATE FUNCTION cerrar_contexto(quien uuid, cerrar boolean) RETURNS text
     $$;
 
 GRANT EXECUTE ON FUNCTION
-    cerrar_contexto(uuid, boolean), agregar_apunte(uuid, text, text, uuid[], boolean, uuid), corregir_apunte(uuid, uuid, text),
-    retirar_apunte(uuid), restaurar_apunte(uuid)
+    cerrar_contexto(uuid, boolean), agregar_apunte(uuid, text, text, uuid[], boolean, uuid),
+    corregir_apunte(uuid, uuid, text, boolean), retirar_apunte(uuid), restaurar_apunte(uuid)
     TO cerebro_app;

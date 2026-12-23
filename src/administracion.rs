@@ -122,16 +122,36 @@ impl Administracion {
         Ok(id)
     }
 
-    /// Desde la siguiente consulta, la IA nunca ve más que esa persona.
-    pub async fn ligar(&self, ia: Uuid, persona: Uuid) -> anyhow::Result<()> {
-        let cambio = sqlx::query("UPDATE sujetos SET a_nombre_de = $2 WHERE id = $1")
+    /// Desde la siguiente consulta, la IA nunca ve más que esa persona. Si iba a nombre de otra,
+    /// revoca sus tokens: esa persona los sigue teniendo y leería el contexto de la nueva.
+    /// Devuelve cuántos fueron.
+    pub async fn ligar(&self, ia: Uuid, persona: Uuid) -> anyhow::Result<u64> {
+        let mut tx = self.gestor.begin().await?;
+        // Espera a quien le esté dando un token en este momento, para alcanzarlo.
+        let anterior: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT a_nombre_de FROM sujetos WHERE id = $1 FOR UPDATE")
+                .bind(ia)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let anterior = anterior.context("no existe ese sujeto")?;
+        sqlx::query("UPDATE sujetos SET a_nombre_de = $2 WHERE id = $1")
             .bind(ia)
             .bind(persona)
-            .execute(&self.gestor)
+            .execute(&mut *tx)
             .await
             .map_err(explicar)?;
-        ensure!(cambio.rows_affected() == 1, "no existe ese sujeto");
-        Ok(())
+        let mut revocados = 0;
+        if anterior.is_some_and(|anterior| anterior != persona) {
+            revocados = sqlx::query(
+                "UPDATE tokens SET revocado = true WHERE NOT revocado AND sujeto_id = $1",
+            )
+            .bind(ia)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(revocados)
     }
 
     pub async fn crear_area(&self, nueva: NuevaArea<'_>) -> anyhow::Result<Uuid> {

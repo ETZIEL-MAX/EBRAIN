@@ -31,6 +31,9 @@ sola dentro de tres meses.
 - **Fechas completas.** «Mañana» deja de servir mañana.
 - **Las fuentes, siempre.** Pon en `fuentes` el `documento` de cada ficha o fragmento en que te
   basaste. Sin fuentes, el apunte queda limitado por todo lo que abriste, y quizá otra IA no lo reciba.
+- **Si la respuesta dice `"limitado": true`**, el apunte heredó límites de lo que leíste y quizá otras
+  IA no lo reciban. Si es algo general, como una preferencia, díselo a la persona: puede quitarle el
+  límite al corregirlo.
 - **Al terminar, un resumen** en `sesion`: qué se hizo, qué se decidió y qué falta.
 
 ## Qué no se anota

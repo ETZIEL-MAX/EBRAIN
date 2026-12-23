@@ -694,6 +694,34 @@ async fn ligar_exige_ia_y_persona() {
     assert_eq!(despues, lista);
 }
 
+/// El token sigue guardado en la computadora de la primera persona: si sirviera, desde ahí se
+/// leería el contexto de la segunda.
+#[tokio::test]
+async fn cambiar_de_persona_revoca_los_tokens_de_la_ia() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let admin = administracion(&b).await;
+    let [ana, luis, ia] = [e.ana_ventas, e.luis_ventas, e.ia_ventas].map(|id| id.to_string());
+    let ligar = |persona: &str| salida_y_avisos(&b, &["sujeto", "ligar", &ia, persona]).1;
+    let suyo = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
+    let de_ana = admin.crear_token(e.ana_ventas, 30, false).await.unwrap();
+    let sirve = async |token: &str| sesion::validar(&b.bases, token).await.is_ok();
+
+    // Al ponerla a nombre de alguien por primera vez se avisa, y repetirlo no cambia nada.
+    let avisos = ligar(&ana);
+    assert!(avisos.contains("leerá su contexto"), "{avisos}");
+    ligar(&ana);
+    assert!(sirve(&suyo.texto).await);
+
+    let avisos = ligar(&luis);
+
+    assert!(avisos.contains("Tokens revocados: 1"), "{avisos}");
+    assert!(!sirve(&suyo.texto).await);
+    assert!(sirve(&de_ana.texto).await);
+    let nuevo = admin.crear_token(e.ia_ventas, 30, false).await.unwrap();
+    assert!(sirve(&nuevo.texto).await);
+}
+
 /// Las IA de quien se va dejan de entrar. Las áreas de la IA se conservan por si se liga a otra
 /// persona, pero sus tokens ya no sirven.
 #[tokio::test]

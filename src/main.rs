@@ -35,13 +35,14 @@ Administración:
       Sin --local, la IA se trata como externa. Con --persona va a su nombre: solo cuenta
       con las áreas que se le asignen y que esa persona también tenga
   sujeto ligar <ia> <persona>
-      Pone a nombre de esa persona una IA que ya existe
+      Pone a nombre de esa persona una IA que ya existe. Si iba a nombre de otra, revoca sus
+      tokens: hay que crearle uno nuevo
   sujeto baja <sujeto>
       Revoca todos sus tokens y los de las IA a su nombre, y le quita todas sus áreas.
       Lo que subió se conserva
   sujeto lista
   token crear <sujeto> --dias <número> [--puede-subir]
-      Muestra el token una sola vez. Sin --puede-subir es de solo lectura: con él
+      Muestra el token una sola vez. Sin --puede-subir solo lee y anota en su contexto: con él
       también se confirma, se cambian áreas, se manda a la papelera y se restaura
   token revocar <identificador del token>
   token lista
@@ -166,8 +167,11 @@ async fn administrar(argumentos: &[&str]) -> anyhow::Result<()> {
         }
         ["sujeto", "ligar", ia, persona] => {
             let (ia, persona) = (identificador(ia)?, identificador(persona)?);
-            conectar().await?.ligar(ia, persona).await?;
-            eprintln!("La IA quedó a nombre de esa persona.");
+            let revocados = conectar().await?.ligar(ia, persona).await?;
+            eprintln!(
+                "La IA quedó a nombre de esa persona. Quien tenga su token leerá su contexto.\n\
+                 Tokens revocados: {revocados}."
+            );
         }
         ["sujeto", "baja", sujeto] => {
             let sujeto = identificador(sujeto)?;

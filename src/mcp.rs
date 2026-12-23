@@ -55,6 +55,8 @@ El contexto de la persona con quien trabajas, si tu llave va a su nombre, lo com
 sesión. Un apunte por idea, corto y que se entienda solo.
 - Da siempre en «fuentes» los documentos de donde salió cada apunte. Sin fuentes, queda limitado \
 por todo lo que abriste.
+- Si la respuesta dice «limitado», quizá otras IA de la persona no reciban ese apunte. Si importa, \
+dile que puede quitarle el límite.
 - No anotes claves, contraseñas ni datos que la persona no pidió guardar.
 - Si el contexto contradice un documento, vale el documento: avísale a la persona.
 

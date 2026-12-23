@@ -67,6 +67,8 @@ pub struct Agregado {
     pub apunte: Uuid,
     /// Ya había uno igual, así que no se creó otro.
     pub repetido: bool,
+    /// Por algo que se leyó, no lo recibirán todas las IA de la persona.
+    pub limitado: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -224,8 +226,8 @@ pub async fn agregar(
         return Err(ErrorApunte::NoValido(MUCHAS_FUENTES));
     }
     let mut tx = contexto.bases.apuntar_sesion(sesion).await?;
-    let (resultado, apunte): (String, Option<Uuid>) =
-        sqlx::query_as("SELECT resultado, apunte FROM agregar_apunte($1, $2, $3, $4, $5, $6)")
+    let (resultado, apunte, limitado): (String, Option<Uuid>, Option<bool>) =
+        sqlx::query_as("SELECT * FROM agregar_apunte($1, $2, $3, $4, $5, $6)")
             .bind(Uuid::new_v4())
             .bind(nuevo.seccion)
             .bind(texto)
@@ -239,22 +241,26 @@ pub async fn agregar(
     Ok(Agregado {
         apunte: apunte.ok_or(sqlx::Error::RowNotFound)?,
         repetido: resultado == "repetido",
+        limitado: limitado.unwrap_or_default(),
     })
 }
 
-/// Crea una versión nueva y retira la anterior. Devuelve la nueva.
+/// Crea una versión nueva y retira la anterior. Devuelve la nueva. Con `sin_limites` deja de
+/// depender de lo que había leído la IA que lo anotó, pero no de sus fuentes.
 pub async fn corregir(
     contexto: &Contexto,
     sesion: &Sesion,
     apunte: Uuid,
     texto: &str,
+    sin_limites: bool,
 ) -> Result<Uuid, ErrorApunte> {
     let texto = en_una_linea(texto, RESUMEN_MAXIMO)?;
     let nuevo = Uuid::new_v4();
-    let accion = sqlx::query_scalar("SELECT corregir_apunte($1, $2, $3)")
+    let accion = sqlx::query_scalar("SELECT corregir_apunte($1, $2, $3, $4)")
         .bind(apunte)
         .bind(nuevo)
-        .bind(texto);
+        .bind(texto)
+        .bind(sin_limites);
     cambiar(contexto, sesion, accion).await?;
     Ok(nuevo)
 }
@@ -466,11 +472,30 @@ pub async fn contexto_md(contexto: &Contexto, sesion: &Sesion) -> Result<Archivo
         .map(|(id, seccion, texto, fecha, autor)| Renglon {
             id,
             seccion,
-            texto,
+            texto: sin_imagenes_ni_html(&texto),
             cierre: format!(" ({fecha}, {autor})\n"),
         })
         .collect();
     Ok(armar(&persona, &renglones))
+}
+
+/// Un visor de Markdown cargaría una imagen de fuera o mostraría el HTML. Se separan con un espacio
+/// porque una diagonal inversa ya escrita anularía otra.
+fn sin_imagenes_ni_html(texto: &str) -> String {
+    let mut limpio = String::with_capacity(texto.len());
+    let mut letras = texto.chars().peekable();
+    while let Some(letra) = letras.next() {
+        limpio.push(letra);
+        let abre = match (letra, letras.peek()) {
+            ('!', Some('[')) => true,
+            ('<', Some(c)) => c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'),
+            _ => false,
+        };
+        if abre {
+            limpio.push(' ');
+        }
+    }
+    limpio
 }
 
 struct Renglon {

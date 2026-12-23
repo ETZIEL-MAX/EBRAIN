@@ -1089,6 +1089,72 @@ async fn releer_un_apunte_no_lo_saca_de_su_area() {
     assert!(!lo_recibe(&b, de_ventas, "Lo que decía").await);
 }
 
+/// Leer el contexto cuenta como recibirlo, así que el límite pasa de una sesión a la siguiente. La
+/// IA se entera, y la persona lo puede quitar.
+#[tokio::test]
+async fn el_limite_se_avisa_y_la_persona_lo_quita() {
+    let b = base_de_prueba().await;
+    let e = ana_con_todo(&b).await;
+    let externa = ia_de(&b, "externa", true, e.ana_ventas, &[e.ventas]).await;
+    let local = ia_de(&b, "local", false, e.ana_ventas, &[e.ventas, e.nominas]).await;
+    let agregar = async |c: &Cliente, texto: &str| {
+        let apunte = json!({ "seccion": "preferencias", "texto": texto });
+        usar(c, "agregar_al_contexto", apunte).await.unwrap()
+    };
+    let c = Cliente::nuevo(&b, local).await;
+    assert_eq!(agregar(&c, "Antes de leer").await["limitado"], false);
+    let abrir = json!({ "fragmento": e.sueldos.fragmento });
+    usar(&c, "abrir_fragmento", abrir).await.unwrap();
+    assert_eq!(agregar(&c, "Primera").await["limitado"], true);
+
+    let mut ultimo = Value::Null;
+    for texto in ["Segunda", "Tercera"] {
+        let c = Cliente::nuevo(&b, local).await;
+        usar(&c, "leer_contexto", json!({})).await.unwrap();
+        ultimo = agregar(&c, texto).await;
+        assert_eq!(ultimo["limitado"], true);
+        assert!(!lo_recibe(&b, externa, texto).await);
+    }
+    assert_eq!(agregar(&c, "Tercera").await["limitado"], true);
+
+    let ana = Cliente::nuevo(&b, e.ana_ventas).await;
+    let ruta = format!(
+        "/api/contexto/apuntes/{}/corregir",
+        ultimo["apunte"].as_str().unwrap()
+    );
+    let corregir = async |ruta: &str, cuerpo: Value| {
+        let peticion = Request::post(ruta).header(header::CONTENT_TYPE, "application/json");
+        let (codigo, cuerpo) =
+            leer(ana.enviar(peticion, Body::from(cuerpo.to_string())).await).await;
+        assert_eq!(codigo, StatusCode::CREATED, "{cuerpo}");
+        let nuevo: Value = serde_json::from_str(&cuerpo).unwrap();
+        format!(
+            "/api/contexto/apuntes/{}/corregir",
+            nuevo["apunte"].as_str().unwrap()
+        )
+    };
+    let ruta = corregir(&ruta, json!({ "texto": "Sigue igual" })).await;
+    assert!(!lo_recibe(&b, externa, "Sigue igual").await);
+    corregir(&ruta, json!({ "texto": "Libre", "sin_limites": true })).await;
+    assert!(lo_recibe(&b, externa, "Libre").await);
+
+    // Las fuentes no se quitan: de un documento que no ve, nunca lo recibe.
+    let c = Cliente::nuevo(&b, local).await;
+    let apunte = json!({ "seccion": "decisiones", "texto": "Con fuente",
+        "fuentes": [e.sueldos.id] });
+    let agregado = usar(&c, "agregar_al_contexto", apunte).await.unwrap();
+    let ruta = format!(
+        "/api/contexto/apuntes/{}/corregir",
+        agregado["apunte"].as_str().unwrap()
+    );
+    corregir(
+        &ruta,
+        json!({ "texto": "Con su fuente", "sin_limites": true }),
+    )
+    .await;
+    assert!(!lo_recibe(&b, externa, "Con su fuente").await);
+}
+
 /// Un documento malicioso puede lograr que la IA lo apunte, pero no que se lea como otra cosa.
 #[tokio::test]
 async fn una_orden_en_un_apunte_sale_como_dato() {
