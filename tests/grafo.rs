@@ -17,8 +17,8 @@ use cerebro::grafo::{ErrorGrafo, FichaNodo, Sentido, Vecinos, vecinos, ver_ficha
 use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
-    BasePrueba, Cliente, Empresa, base_de_prueba, clientes, contar_trabajo, dar_tokens,
-    fragmento_de, ia, leer, persona, sesion,
+    BasePrueba, Cliente, Empresa, abrir_conexiones, base_de_prueba, clientes, contar_trabajo,
+    dar_tokens, fragmento_de, ia, leer, persona, sesion,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -1915,7 +1915,7 @@ async fn vecinos_lentos(b: &BasePrueba, segundos: f64) {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn quien_explora_el_grafo_no_detiene_a_los_demas() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
@@ -1923,6 +1923,7 @@ async fn quien_explora_el_grafo_no_detiene_a_los_demas() {
     let eva = persona(&b, "eva_ventas", e.ventas, "lector").await;
     vecinos_lentos(&b, 2.5).await;
     let [ana, luis, eva, nora] = clientes(&mut b, [e.ana_ventas, e.luis_ventas, eva, nora]).await;
+    abrir_conexiones(&ana, e.ana_ventas).await;
     let ruta = format!("/api/nodos/{}/vecinos", e.nodo_comun);
 
     let exploran = join_all([&ana, &luis, &eva].map(async |quien| {
@@ -1968,7 +1969,8 @@ async fn quien_explora_el_grafo_no_detiene_a_los_demas() {
 async fn el_turno_se_libera_cuando_la_base_termina() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
-    vecinos_lentos(&b, 1.0).await;
+    // Más de lo que se espera abajo y menos de lo que se espera un turno.
+    vecinos_lentos(&b, 0.7).await;
     let [ana] = clientes(&mut b, [e.ana_ventas]).await;
     let c = &ana.contexto;
     let suya = sesion(e.ana_ventas);

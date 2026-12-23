@@ -1,7 +1,7 @@
 //! Respuestas de error de la API.
 
 use axum::Json;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -25,6 +25,8 @@ pub enum ErrorApi {
     /// Se entiende, pero lo que trae no sirve. Lleva la explicación.
     NoValido(&'static str),
     DemasiadoGrande,
+    /// Lo mismo, pero de un mensaje de MCP.
+    MensajeLargo,
     SinTipoJson,
     /// El cuerpo no terminó de llegar a tiempo.
     Tardanza,
@@ -133,105 +135,98 @@ impl From<ErrorGrafo> for ErrorApi {
     }
 }
 
-impl IntoResponse for ErrorApi {
-    fn into_response(self) -> Response {
-        let cuerpo = |mensaje: &str| Json(json!({ "error": mensaje }));
+impl ErrorApi {
+    pub fn codigo(&self) -> StatusCode {
+        self.partes().0
+    }
+
+    pub fn mensaje(&self) -> &'static str {
+        self.partes().1
+    }
+
+    fn partes(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::NoEncontrado => {
-                (StatusCode::NOT_FOUND, cuerpo("No se encontró.")).into_response()
-            }
-            Self::SinSesion => (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
-                cuerpo("El token falta o no es válido."),
-            )
-                .into_response(),
-            Self::SinPermiso => (
-                StatusCode::FORBIDDEN,
-                cuerpo("No tienes permiso para hacer eso."),
-            )
-                .into_response(),
+            Self::NoEncontrado => (StatusCode::NOT_FOUND, "No se encontró."),
+            Self::SinSesion => (StatusCode::UNAUTHORIZED, "El token falta o no es válido."),
+            Self::SinPermiso => (StatusCode::FORBIDDEN, "No tienes permiso para hacer eso."),
             Self::EstadoIncorrecto => (
                 StatusCode::CONFLICT,
-                cuerpo("El documento no está en un estado que permita hacer eso."),
-            )
-                .into_response(),
-            Self::MalEscrita => (
-                StatusCode::BAD_REQUEST,
-                cuerpo("La petición está mal escrita."),
-            )
-                .into_response(),
-            Self::NoValido(mensaje) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, cuerpo(mensaje)).into_response()
-            }
+                "El documento no está en un estado que permita hacer eso.",
+            ),
+            Self::MalEscrita => (StatusCode::BAD_REQUEST, "La petición está mal escrita."),
+            Self::NoValido(mensaje) => (StatusCode::UNPROCESSABLE_ENTITY, *mensaje),
             Self::DemasiadoGrande => (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                cuerpo("El archivo pasa del límite de 10 MB."),
-            )
-                .into_response(),
+                "El archivo pasa del límite de 10 MB.",
+            ),
+            Self::MensajeLargo => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "El mensaje es demasiado largo.",
+            ),
             Self::SinTipoJson => (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                cuerpo("Falta la cabecera «Content-Type: application/json»."),
-            )
-                .into_response(),
+                "Falta la cabecera «Content-Type: application/json».",
+            ),
             Self::Tardanza => (
                 StatusCode::REQUEST_TIMEOUT,
-                cuerpo("La petición tardó demasiado en llegar."),
-            )
-                .into_response(),
+                "La petición tardó demasiado en llegar.",
+            ),
             Self::MuchasPeticiones => (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                cuerpo("Tienes demasiadas peticiones a la vez. Intenta de nuevo en un segundo."),
-            )
-                .into_response(),
+                "Tienes demasiadas peticiones a la vez. Intenta de nuevo en un segundo.",
+            ),
             Self::MuchasSubidas => (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "5")],
-                cuerpo("Hay demasiadas subidas a la vez. Intenta de nuevo en unos segundos."),
-            )
-                .into_response(),
+                "Hay demasiadas subidas a la vez. Intenta de nuevo en unos segundos.",
+            ),
             Self::SubidaEnEspera => (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "5")],
-                cuerpo(
-                    "Otra subida está tardando más de lo normal y la tuya no se guardó. Intenta de \
+                "Otra subida está tardando más de lo normal y la tuya no se guardó. Intenta de \
                      nuevo en unos segundos.",
-                ),
-            )
-                .into_response(),
+            ),
             Self::MuchasBusquedas => (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                cuerpo("Hay demasiadas búsquedas a la vez. Intenta de nuevo en un segundo."),
-            )
-                .into_response(),
+                "Hay demasiadas búsquedas a la vez. Intenta de nuevo en un segundo.",
+            ),
             Self::MuchasLecturas => (
                 StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                cuerpo("Hay demasiadas consultas a la vez. Intenta de nuevo en un segundo."),
-            )
-                .into_response(),
+                "Hay demasiadas consultas a la vez. Intenta de nuevo en un segundo.",
+            ),
             Self::BusquedaLenta => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                cuerpo("La búsqueda tardó demasiado. Usa palabras más específicas."),
-            )
-                .into_response(),
+                "La búsqueda tardó demasiado. Usa palabras más específicas.",
+            ),
             Self::GrafoLento => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                cuerpo("La consulta tardó demasiado. Intenta de nuevo."),
-            )
-                .into_response(),
+                "La consulta tardó demasiado. Intenta de nuevo.",
+            ),
             Self::DiscoCaido => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                cuerpo("No se pudo guardar el archivo."),
-            )
-                .into_response(),
+                "No se pudo guardar el archivo.",
+            ),
             Self::BaseCaida => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                cuerpo("La base de datos no responde."),
-            )
-                .into_response(),
+                "La base de datos no responde.",
+            ),
         }
+    }
+
+    fn cabecera(&self) -> Option<(HeaderName, &'static str)> {
+        match self {
+            Self::SinSesion => Some((header::WWW_AUTHENTICATE, "Bearer")),
+            Self::MuchasPeticiones | Self::MuchasBusquedas | Self::MuchasLecturas => {
+                Some((header::RETRY_AFTER, "1"))
+            }
+            Self::MuchasSubidas | Self::SubidaEnEspera => Some((header::RETRY_AFTER, "5")),
+            _ => None,
+        }
+    }
+}
+
+impl IntoResponse for ErrorApi {
+    fn into_response(self) -> Response {
+        let cuerpo = Json(json!({ "error": self.mensaje() }));
+        let cabecera = self.cabecera().map(|cabecera| [cabecera]);
+        (self.codigo(), cabecera, cuerpo).into_response()
     }
 }

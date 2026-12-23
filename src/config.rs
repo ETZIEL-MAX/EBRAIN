@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
+use axum::http::uri::Authority;
 use sqlx::postgres::PgConnectOptions;
 
 /// Usuarios de PostgreSQL con los que se puede entrar.
@@ -57,6 +58,8 @@ pub struct Config {
     pub puerto: u16,
     pub base: String,
     pub escucha: SocketAddr,
+    /// Nombres públicos con los que una IA puede llegar a `/mcp`, además de esta computadora.
+    pub hosts: Vec<String>,
     /// Carpeta donde se guardan los archivos originales.
     pub datos: PathBuf,
     /// Para la fecha que se muestra de cada archivo.
@@ -96,6 +99,7 @@ impl Config {
                 "CEREBRO_ESCUCHA",
                 &texto("CEREBRO_ESCUCHA", "127.0.0.1:8090"),
             )?,
+            hosts: nombres_publicos(&texto("CEREBRO_HOSTS", ""))?,
             datos: texto("CEREBRO_DATOS", "datos").into(),
             zona_horaria: texto("CEREBRO_ZONA_HORARIA", "America/Mexico_City"),
             conexiones_maximas: interpretar(
@@ -132,6 +136,28 @@ impl Config {
             .password(self.clave(usuario)?)
             .database(&self.base))
     }
+}
+
+/// Separados por comas, cada uno con su puerto o sin él. Uno mal escrito nunca coincidiría con
+/// nada, y nadie sabría por qué.
+fn nombres_publicos(valor: &str) -> anyhow::Result<Vec<String>> {
+    valor
+        .split(',')
+        .map(str::trim)
+        .filter(|nombre| !nombre.is_empty())
+        .map(|nombre| {
+            let bien_escrito = Authority::from_str(nombre).is_ok_and(|partes| {
+                let letras = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+                partes.host().chars().all(letras) && !nombre.contains('@')
+            });
+            ensure!(
+                bien_escrito,
+                "la variable CEREBRO_HOSTS tiene un valor no válido: «{nombre}». \
+                 Escribe solo el nombre, como cerebro.empresa.mx"
+            );
+            Ok(nombre.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 fn interpretar<T: FromStr>(variable: &str, valor: &str) -> anyhow::Result<T> {
@@ -181,6 +207,25 @@ mod tests {
         assert_eq!(config.paso, Duration::from_millis(100));
         assert_eq!(config.conexiones_de_lectura, 10);
         assert_eq!(config.conexiones_por_reserva, 5);
+    }
+
+    #[test]
+    fn los_nombres_publicos_se_revisan() {
+        assert_eq!(config_con(&[]).unwrap().hosts, [""; 0]);
+        let config = config_con(&[("CEREBRO_HOSTS", " Cerebro.Empresa.mx, otro.mx:8443 ,")]);
+        let hosts = config.unwrap().hosts;
+        assert_eq!(hosts, ["cerebro.empresa.mx", "otro.mx:8443"]);
+        for mal in [
+            "https://cerebro.mx",
+            "cerebro.mx/mcp",
+            "*",
+            "*.mx",
+            "a@b.mx",
+            "a b",
+        ] {
+            let error = config_con(&[("CEREBRO_HOSTS", mal)]).err().unwrap();
+            assert!(error.to_string().contains("CEREBRO_HOSTS"), "{mal}");
+        }
     }
 
     #[test]

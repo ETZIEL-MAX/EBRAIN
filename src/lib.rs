@@ -1,5 +1,6 @@
 pub mod administracion;
 pub mod api;
+pub mod auditoria;
 pub mod busqueda;
 pub mod config;
 pub mod contexto;
@@ -8,6 +9,7 @@ pub mod documentos;
 pub mod error;
 pub mod fragmentar;
 pub mod grafo;
+pub mod mcp;
 pub mod nombres;
 pub mod originales;
 pub mod paso;

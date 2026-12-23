@@ -15,8 +15,8 @@ use cerebro::grafo::{Extraccion, extraer_todo, vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
-    BasePrueba, Cliente, Empresa, Trabajo, base_de_prueba, clientes, contar_trabajo, dar_tokens,
-    fragmento_de, sesion,
+    BasePrueba, Cliente, Empresa, Trabajo, abrir_conexiones, base_de_prueba, clientes,
+    contar_trabajo, dar_tokens, fragmento_de, sesion,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -1409,14 +1409,7 @@ async fn cuatro_busquedas_juntas_de_un_sujeto_se_atienden() {
     }
 }
 
-/// Al arrancar, abrir las conexiones retrasa hasta los rechazos. Donde se mide el reparto de
-/// turnos, se abren antes.
-async fn abrir_conexiones(cliente: &Cliente, sujeto: Uuid) {
-    let conexiones = (0..10).map(|_| cliente.contexto.bases.leer_como(sujeto));
-    assert!(join_all(conexiones).await.iter().all(Result::is_ok));
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn quien_busca_mucho_no_detiene_a_los_demas() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
@@ -1465,7 +1458,7 @@ async fn aperturas_lentas(b: &BasePrueba) {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn quien_pide_mucho_no_detiene_a_los_demas() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;

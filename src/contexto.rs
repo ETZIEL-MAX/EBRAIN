@@ -1,10 +1,12 @@
 //! Lo que comparten todas las peticiones.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use axum::extract::FromRef;
 
+use crate::auditoria::Registro;
 use crate::config::Config;
 use crate::db::Bases;
 use crate::originales::Originales;
@@ -13,6 +15,7 @@ use crate::turnos::{Cupo, Lecturas, Turnos};
 #[derive(Clone)]
 pub struct Contexto {
     pub bases: Bases,
+    pub registro: Registro,
     pub originales: Originales,
     /// Para cualquier petición con sesión. Los otros dos se suman a este.
     pub peticiones: Turnos,
@@ -21,6 +24,8 @@ pub struct Contexto {
     /// Para usar una conexión de lectura después de validar el token.
     pub lecturas: Lecturas,
     pub zona_horaria: String,
+    /// Nombres públicos con los que se puede llegar a `/mcp`.
+    pub hosts: Arc<[String]>,
     pub espera_cuerpo: Duration,
     pub paso: Duration,
 }
@@ -30,12 +35,14 @@ impl Contexto {
     pub fn nuevo(bases: Bases, config: &Config) -> Self {
         let cupo = |lugares, en_espera| Cupo { lugares, en_espera };
         Self {
+            registro: Registro::nuevo(&bases),
             bases,
             originales: Originales::en(&config.datos),
             peticiones: Turnos::por_sujeto(cupo(4, 16)),
             subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 0)),
             lecturas: Lecturas::nuevas(),
             zona_horaria: config.zona_horaria.clone(),
+            hosts: config.hosts.as_slice().into(),
             espera_cuerpo: config.espera_cuerpo,
             paso: config.paso,
         }

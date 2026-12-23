@@ -13,9 +13,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Docker para Windows necesita la ruta con unidad; «pwd -W» solo existe en Git Bash.
 raiz=$(pwd -W 2>/dev/null || pwd)
 
-base=$(docker compose ps --quiet --status running db)
+base=$(docker compose ps --quiet --status running db-pruebas)
 if [[ -z $base ]]; then
-    echo "La base no está encendida. Ejecuta: docker compose up -d --wait db" >&2
+    echo "La base no está encendida. Ejecuta: docker compose up -d --wait db-pruebas" >&2
     exit 1
 fi
 red=$(docker inspect --format '{{range $red, $_ := .NetworkSettings.Networks}}{{println $red}}{{end}}' "$base" | head -n 1)
@@ -27,17 +27,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 IMAGEN
 
-# Las pruebas leen .env de la carpeta del código. Si las claves vienen del entorno se
-# pasan por nombre, para que su valor no aparezca en la orden.
-claves=()
-for clave in ADMIN LECTOR APP AUDITOR GESTOR; do
-    variable=CEREBRO_CLAVE_$clave
-    if [[ -n ${!variable:-} ]]; then
-        export "${variable?}"
-        claves+=(--env "$variable")
-    fi
-done
-
 docker run --rm --init --cpus 4 --network "$red" \
     --volume "$raiz:/codigo:ro" \
     --volume cerebro_pruebas_target:/target \
@@ -47,9 +36,8 @@ docker run --rm --init --cpus 4 --network "$red" \
     --env CARGO_HOME=/cargo \
     --env RUSTUP_HOME=/rustup \
     --env CARGO_BUILD_JOBS=4 \
-    --env CEREBRO_DB_SERVIDOR=db \
-    --env CEREBRO_DB_PUERTO=5432 \
-    "${claves[@]}" \
+    --env CEREBRO_PRUEBAS_SERVIDOR=db-pruebas \
+    --env CEREBRO_PRUEBAS_PUERTO=5432 \
     --workdir /codigo \
     cerebro-pruebas:ubuntu-24.04 \
     bash -euo pipefail -c '

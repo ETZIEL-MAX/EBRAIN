@@ -7,8 +7,8 @@
 // Cada archivo de pruebas compila este módulo por su cuenta y usa solo una parte.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
 use cerebro::preparar;
 use cerebro::sesion::{Sesion, TipoSujeto};
+use futures_util::future::join_all;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::runtime::Runtime;
@@ -153,21 +154,17 @@ async fn plantilla() -> Arc<BaseTemporal> {
     plantilla
 }
 
-/// Configuración del entorno o, si falta algo, de `.env`, sobre la base indicada.
+/// Una base que solo existe para esto, con claves propias. No usa las de `.env`: las pruebas
+/// crean y borran bases y cambian claves, y eso nunca debe ocurrir en una instalación real.
 fn config_de(base: &str) -> Config {
-    static ARCHIVO: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-        let ruta = Path::new(env!("CARGO_MANIFEST_DIR")).join(".env");
-        match dotenvy::from_path_iter(ruta) {
-            Ok(variables) => variables
-                .collect::<Result<_, _>>()
-                .expect(".env mal escrito"),
-            Err(_) => HashMap::new(),
+    let mut config = Config::desde_variables(|nombre| match nombre {
+        "CEREBRO_DB_SERVIDOR" => std::env::var("CEREBRO_PRUEBAS_SERVIDOR").ok(),
+        "CEREBRO_DB_PUERTO" => {
+            Some(std::env::var("CEREBRO_PRUEBAS_PUERTO").unwrap_or_else(|_| "5435".to_owned()))
         }
-    });
-    let mut config = Config::desde_variables(|nombre| {
-        std::env::var(nombre)
-            .ok()
-            .or_else(|| ARCHIVO.get(nombre).cloned())
+        _ => nombre
+            .starts_with("CEREBRO_CLAVE_")
+            .then(|| "solo-para-pruebas".to_owned()),
     })
     .unwrap();
     config.base = base.to_owned();
@@ -191,21 +188,31 @@ impl BaseTemporal {
         let plantilla = plantilla.unwrap_or("template1");
         let orden = format!("CREATE DATABASE {nombre} TEMPLATE {plantilla}");
         FONDO.spawn(corrida.ejecutar(orden)).await.unwrap().unwrap();
+        VIVAS.fetch_add(1, Ordering::SeqCst);
         Self { nombre }
     }
 }
 
+/// Bases que alguna prueba todavía usa.
+static VIVAS: AtomicU32 = AtomicU32::new(0);
+
 impl Drop for BaseTemporal {
+    /// Borrar espera a las conexiones que estén entrando a PostgreSQL, y las de esta prueba solo
+    /// avanzan en este hilo: si se quedara esperando, detendría a todas las pruebas. Solo espera
+    /// la última, para que el programa no termine antes de borrar.
     fn drop(&mut self) {
-        let orden = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.nombre);
+        let nombre = std::mem::take(&mut self.nombre);
         let (avisar, esperar) = mpsc::channel();
         FONDO.spawn(async move {
-            let _ = avisar.send(corrida().await.ejecutar(orden).await);
+            let orden = format!("DROP DATABASE IF EXISTS {nombre} WITH (FORCE)");
+            // Sin `panic!`: soltar durante el fallo de una prueba abortaría la corrida.
+            if let Err(error) = corrida().await.ejecutar(orden).await {
+                eprintln!("no se pudo borrar {nombre}: {error}");
+            }
+            let _ = avisar.send(());
         });
-        // Sin `panic!`: soltar durante el fallo de una prueba abortaría la corrida.
-        match esperar.recv() {
-            Ok(Ok(())) => {}
-            otro => eprintln!("no se pudo borrar {}: {otro:?}", self.nombre),
+        if VIVAS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = esperar.recv();
         }
     }
 }
@@ -235,7 +242,7 @@ async fn iniciar_corrida() -> Corrida {
     let opciones = config_de("postgres").conexion(Usuario::Admin).unwrap();
     let mut conexion = PgConnection::connect_with(&opciones)
         .await
-        .expect("no hay base: ejecuta «docker compose up -d --wait db»");
+        .expect("no hay base de pruebas: ejecuta «docker compose up -d --wait db-pruebas»");
     borrar_restos(&mut conexion).await.unwrap();
     // El candado dura lo que esta conexión, así que marca la corrida como viva.
     let id: i32 = sqlx::query_scalar("SELECT (random() * 2147483646)::int")
@@ -612,4 +619,23 @@ pub async fn clientes<const N: usize>(b: &mut BasePrueba, sujetos: [Uuid; N]) ->
         clientes.push(cliente);
     }
     clientes.try_into().ok().unwrap()
+}
+
+/// Al arrancar, abrir las conexiones y estrenarlas retrasa hasta los rechazos. Donde se mide el
+/// reparto de turnos, se hace antes. Esas pruebas usan varios hilos, como el servidor.
+pub async fn abrir_conexiones(cliente: &Cliente, sujeto: Uuid) {
+    let bases = &cliente.contexto.bases;
+    let lecturas = join_all((0..10).map(|_| bases.leer_como(sujeto))).await;
+    assert!(lecturas.iter().all(Result::is_ok));
+
+    let abiertas = join_all((0..2).map(|_| bases.auditor.begin())).await;
+    for tx in abiertas {
+        let mut tx = tx.unwrap();
+        sqlx::query("INSERT INTO auditoria (id, accion, resultado) VALUES ($1, 'abrir', '200')")
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    }
 }

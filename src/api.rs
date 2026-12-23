@@ -9,19 +9,22 @@ use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::routing::{get, post};
+use axum::middleware::from_fn_with_state;
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::auditoria::{Notas, con_registro};
 use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
 use crate::error::ErrorApi;
 use crate::grafo::{self, FichaNodo, Vecinos};
+use crate::mcp;
 use crate::paso::{a_paso, hasta_el_paso};
 use crate::sesion::{self, ErrorSesion, Sesion};
 use crate::turnos::Turno;
@@ -30,8 +33,14 @@ use crate::turnos::Turno;
 const JSON_MAXIMO: usize = 16 * 1024;
 
 pub fn rutas(contexto: Contexto) -> Router {
+    let servicio = mcp::servicio(&contexto);
+    let mcp = any(
+        move |State(contexto): State<Contexto>, sesion: EnTurno, peticion: Request| {
+            mcp::atender(servicio.clone(), contexto, sesion, peticion)
+        },
+    );
+    let registro = from_fn_with_state(contexto.clone(), con_registro);
     Router::new()
-        .route("/salud", get(salud))
         .route("/api/buscar", get(buscar))
         .route("/api/fragmentos/{id}", get(abrir_fragmento))
         .route("/api/nodos/{id}", get(ver_ficha))
@@ -51,6 +60,10 @@ pub fn rutas(contexto: Contexto) -> Router {
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
         .fallback(async || ErrorApi::NoEncontrado)
+        .route("/mcp", mcp.layer(DefaultBodyLimit::max(JSON_MAXIMO)))
+        .layer(registro)
+        // Después del registro: no dice nada de nadie y se revisa cada pocos segundos.
+        .route("/salud", get(salud))
         .with_state(contexto)
 }
 
@@ -96,6 +109,7 @@ async fn subir(
     // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y los turnos no
     // quedan libres antes de tiempo. El de subir se queda completo hasta la respuesta, también
     // el lugar que es de todos: son dos, y una persona puede ocuparlos con dos tokens.
+    let notas = sesion.notas().clone();
     let subida = tokio::spawn(async move {
         // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
         // dónde cae el borde.
@@ -110,6 +124,7 @@ async fn subir(
     let subida = subida
         .await
         .map_err(|error| ErrorSubida::Archivo(error.into()))??;
+    notas.dato("documento", subida.documento.to_string());
     let codigo = if subida.repetido {
         StatusCode::OK
     } else {
@@ -119,7 +134,10 @@ async fn subir(
 }
 
 /// Sin esto, una petición que nunca termina ocuparía memoria para siempre.
-async fn a_tiempo<T>(espera: Duration, lectura: impl Future<Output = T>) -> Result<T, ErrorApi> {
+pub(crate) async fn a_tiempo<T>(
+    espera: Duration,
+    lectura: impl Future<Output = T>,
+) -> Result<T, ErrorApi> {
     tokio::time::timeout(espera, lectura)
         .await
         .map_err(|_| ErrorApi::Tardanza)
@@ -137,9 +155,17 @@ struct Areas {
     areas: Vec<Uuid>,
 }
 
-async fn areas(contexto: &Contexto, peticion: Request) -> Result<Vec<Uuid>, ErrorApi> {
+async fn areas(
+    contexto: &Contexto,
+    sesion: &EnTurno,
+    peticion: Request,
+) -> Result<Vec<Uuid>, ErrorApi> {
     match a_tiempo(contexto.espera_cuerpo, Json::from_request(peticion, &())).await? {
-        Ok(Json(Areas { areas })) => Ok(areas),
+        Ok(Json(Areas { areas })) => {
+            let elegidas: Vec<String> = areas.iter().map(Uuid::to_string).collect();
+            sesion.notas().dato("areas", elegidas);
+            Ok(areas)
+        }
         Err(JsonRejection::MissingJsonContentType(_)) => Err(ErrorApi::SinTipoJson),
         // Lo único que cabe en este cuerpo es la lista de áreas.
         Err(rechazo) if rechazo.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -156,7 +182,7 @@ async fn confirmar(
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
     let documento = identificador(id)?;
-    let areas = areas(&contexto, peticion).await?;
+    let areas = areas(&contexto, &sesion, peticion).await?;
     documentos::confirmar(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -168,7 +194,7 @@ async fn cambiar_areas(
     peticion: Request,
 ) -> Result<StatusCode, ErrorApi> {
     let documento = identificador(id)?;
-    let areas = areas(&contexto, peticion).await?;
+    let areas = areas(&contexto, &sesion, peticion).await?;
     documentos::cambiar_areas(&contexto, &sesion, documento, &areas).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -262,17 +288,23 @@ async fn vecinos(
 /// límite.
 pub struct EnTurno {
     sesion: Sesion,
+    notas: Notas,
     _turno: Turno,
 }
 
 impl EnTurno {
+    /// Lo que quedará en el registro de esta petición.
+    pub(crate) fn notas(&self) -> &Notas {
+        &self.notas
+    }
+
     /// Por aquí pasa toda ruta que lee. Lo que tarda no debe decir si existe algo ajeno: ni la
     /// respuesta ni los turnos de quien pide, que quedan libres hasta el siguiente paso. Va en
     /// su propia tarea para que irse no cambie nada.
     ///
     /// El paso se cuenta desde que tiene todos sus turnos: si contara la espera por ellos, quien
     /// pide elegiría dónde cae el borde.
-    async fn leer<T, F>(
+    pub(crate) async fn leer<T, F>(
         self,
         contexto: Contexto,
         lectura: impl FnOnce(Contexto, Sesion) -> F,
@@ -323,9 +355,13 @@ impl FromRequestParts<Contexto> for EnTurno {
             .map(|(_, token)| token)
             .ok_or(ErrorSesion::Invalido)?;
         let sesion = sesion::validar(&contexto.bases, token).await?;
+        let notas = partes.extensions.get::<Notas>().cloned();
+        let notas = notas.unwrap_or_default();
+        notas.quien(&sesion);
         let turno = contexto.peticiones.tomar(sesion.sujeto).await;
         Ok(Self {
             sesion,
+            notas,
             _turno: turno.ok_or(ErrorApi::MuchasPeticiones)?,
         })
     }
@@ -382,12 +418,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ruta_inexistente_da_404_con_mensaje() {
-        let esperado = (404, r#"{"error":"No se encontró."}"#.to_owned());
-        assert_eq!(pedir("/no-existe").await, esperado);
-    }
-
-    #[tokio::test]
     async fn sin_base_se_avisa_en_vez_de_rechazar_el_token() {
         let esperado = (
             503,
@@ -395,6 +425,8 @@ mod tests {
         );
         assert_eq!(pedir("/salud").await, esperado);
         assert_eq!(pedir("/privada").await, esperado);
+        // Tampoco se puede registrar que alguien preguntó.
+        assert_eq!(pedir("/no-existe").await, esperado);
     }
 
     /// Lo que no puede ser un token se rechaza sin ocupar la base, que aquí no responde.

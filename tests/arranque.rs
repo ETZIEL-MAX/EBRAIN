@@ -1,6 +1,7 @@
 mod comun;
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -214,7 +215,14 @@ async fn la_base_de_prueba_se_borra() {
 
     drop(b);
 
-    assert!(!existe(&config).await);
+    // Se borra aparte, para no detener a las demás pruebas.
+    let borrada = async {
+        while existe(&config).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let limite = Duration::from_secs(30);
+    assert!(tokio::time::timeout(limite, borrada).await.is_ok());
 }
 
 async fn existe(config: &Config) -> bool {
