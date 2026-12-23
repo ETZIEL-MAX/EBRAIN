@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cerebro::administracion::Administracion;
+use cerebro::auditoria::EN_ESPERA;
 use cerebro::busqueda::{abrir_fragmento, buscar};
 use cerebro::contexto::Contexto;
 use cerebro::grafo::{vecinos, ver_ficha};
@@ -688,4 +689,64 @@ async fn un_renglon_que_falla_no_afecta_a_los_demas() {
         assert_eq!(codigo.as_u16(), esperado, "{i}");
     }
     assert_eq!(registro(&b).await.len(), 11);
+}
+
+/// Si la tabla del registro está ocupada (por ejemplo, porque alguien le da mantenimiento), se
+/// avisa en unos segundos en vez de dejar esperando, y al soltarla todo sigue como antes.
+#[tokio::test]
+async fn un_registro_detenido_avisa_y_se_recupera() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = Cliente::nuevo(&b, e.ana_ventas).await;
+    let ruta = format!("/api/fragmentos/{}", e.cotizacion.fragmento);
+    let mut mantenimiento = b.propietario.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE auditoria")
+        .execute(&mut *mantenimiento)
+        .await
+        .unwrap();
+
+    let inicio = Instant::now();
+    let respuestas = join_all((0..12).map(|_| c.get(&ruta))).await;
+
+    let tardo = inicio.elapsed();
+    assert!(tardo < Duration::from_secs(8), "{tardo:?}");
+    for (codigo, cuerpo) in respuestas {
+        assert_eq!(codigo, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!cuerpo.contains("Cotización"), "{cuerpo}");
+    }
+    mantenimiento.rollback().await.unwrap();
+    assert_eq!(c.get(&ruta).await.0, StatusCode::OK);
+}
+
+/// Los que esperan ocupan memoria: pasado un tope, se rechaza de inmediato.
+#[tokio::test]
+async fn los_renglones_en_espera_tienen_un_tope() {
+    let b = base_de_prueba().await;
+    let nadie = Cliente {
+        contexto: b.contexto(),
+        token: "cualquiera".to_owned(),
+    };
+    let mut mantenimiento = b.propietario.begin().await.unwrap();
+    sqlx::raw_sql("LOCK TABLE auditoria")
+        .execute(&mut *mantenimiento)
+        .await
+        .unwrap();
+
+    let respuestas = join_all((0..EN_ESPERA + 600).map(async |_| {
+        let inicio = Instant::now();
+        let codigo = nadie.get("/no-existe").await.0;
+        (codigo, inicio.elapsed())
+    }))
+    .await;
+
+    assert!(
+        respuestas
+            .iter()
+            .all(|(codigo, _)| *codigo == StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let de_inmediato = respuestas
+        .iter()
+        .filter(|(_, tardo)| *tardo < Duration::from_secs(3));
+    let cuantos = de_inmediato.count();
+    assert!((50..=600).contains(&cuantos), "{cuantos}");
 }

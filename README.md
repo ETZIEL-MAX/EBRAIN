@@ -12,18 +12,19 @@ Necesitas Docker con Compose: [Docker Engine](https://docs.docker.com/engine/ins
 Ubuntu 24.04 o [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) en
 Windows. Los comandos se escriben en esta carpeta y son iguales en los dos, salvo donde se indica.
 
-1. Copia `.env.example` como `.env` y pon una clave larga y distinta en cada renglón.
+1. Copia `.env.example` como `.env` y pon una clave larga y distinta en cada renglón. **Se hace una
+   sola vez**: la base se queda con las claves del primer encendido, y con otras no deja entrar.
 
-   En Ubuntu, esto lo hace solo:
+   En Ubuntu, esto lo hace solo, y no toca un `.env` que ya exista:
 
    ```bash
-   (umask 077; while IFS= read -r r; do case $r in CEREBRO_CLAVE_*=) echo "$r$(openssl rand -hex 24)";; *) echo "$r";; esac; done < .env.example > .env)
+   [ -e .env ] && echo "Ya hay un .env: no se cambió." || (umask 077; while IFS= read -r r; do case $r in CEREBRO_CLAVE_*=) echo "$r$(openssl rand -hex 24)";; *) echo "$r";; esac; done < .env.example > .env)
    ```
 
    En Windows, con PowerShell:
 
    ```powershell
-   Get-Content .env.example -Encoding UTF8 | ForEach-Object { if ($_ -match '^CEREBRO_CLAVE_\w+=$') { $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $_ + [BitConverter]::ToString($b).Replace('-', '').ToLower() } else { $_ } } | Set-Content .env -Encoding ASCII
+   if (Test-Path .env) { "Ya hay un .env: no se cambió." } else { Get-Content .env.example -Encoding UTF8 | ForEach-Object { if ($_ -match '^CEREBRO_CLAVE_\w+=$') { $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $_ + [BitConverter]::ToString($b).Replace('-', '').ToLower() } else { $_ } } | Set-Content .env -Encoding ASCII }
    ```
 
 2. Enciéndelo. La primera vez tarda varios minutos porque lo compila:
@@ -55,22 +56,43 @@ docker compose run --rm admin token crear <sujeto> --dias 90 --puede-subir
 - **`--solo-ia-local`** impide que una IA de internet lea esa área. Un documento que esté en esa
   área y en otra tampoco se le muestra.
 - **El token se muestra una sola vez.** Sin `--puede-subir` solo sirve para leer.
-- **Alguien se va:** `sujeto baja <sujeto>` revoca sus tokens y le quita sus áreas. Lo que subió se
-  conserva.
+- **Alguien se va:** `sujeto baja <sujeto>` revoca sus tokens y los de las IA a su nombre, y le
+  quita sus áreas. Lo que subió se conserva.
 - `area lista`, `sujeto lista` y `token lista` muestran lo que hay.
 
 ## Subir una nota
 
 Si quien sube es responsable de una sola área, la nota se publica ahí; para elegir otra se agrega
-`&area=<área>`. En los demás casos queda «Por revisar»: solo la ven quien la subió y el dueño, hasta
+`&area=<área>` a la dirección. En los demás casos queda «Por revisar»: solo la ven quien la subió y el dueño, hasta
 que alguien con permiso la confirma con sus áreas. Lo que sube una IA siempre queda así.
 
+En Ubuntu:
+
 ```bash
-curl -X POST "http://127.0.0.1:8090/api/documentos?titulo=Cotizaci%C3%B3n%20Norte" \
+read -rsp "Token: " TOKEN; echo
+curl -X POST "http://127.0.0.1:8090/api/documentos?" --url-query "titulo=Cotización Norte" \
      -H "Authorization: Bearer $TOKEN" --data-binary @cotizacion.md
+```
+
+En Windows, con PowerShell:
+
+```powershell
+$token = Read-Host "Token"
+$titulo = [uri]::EscapeDataString("Cotización Norte")
+Invoke-RestMethod -Method Post "http://127.0.0.1:8090/api/documentos?titulo=$titulo" -Headers @{ Authorization = "Bearer $token" } -InFile cotizacion.md
+```
+
+Responde con el identificador del documento y su estado. Para confirmar uno «Por revisar», en la
+misma ventana:
+
+```bash
 curl -X POST "http://127.0.0.1:8090/api/documentos/<documento>/confirmar" \
      -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
      -d '{"areas": ["<área>"]}'
+```
+
+```powershell
+Invoke-RestMethod -Method Post "http://127.0.0.1:8090/api/documentos/<documento>/confirmar" -Headers @{ Authorization = "Bearer $token" } -ContentType "application/json" -Body '{"areas": ["<área>"]}'
 ```
 
 Para conectar cosas, escribe `[[tipo:nombre]]` dentro de la nota: `[[proveedor:Aceros del Norte]]`.
@@ -85,6 +107,9 @@ docker compose run --rm admin sujeto ia "Claude de ventas"
 docker compose run --rm admin area asignar <sujeto> <área de ventas>
 docker compose run --rm admin token crear <sujeto> --dias 90
 ```
+
+Si la usa una sola persona, ponla a su nombre con `--persona <persona>` al crearla, o después con
+`sujeto ligar <ia> <persona>`: así nunca ve más que esa persona, aunque se le quite un área.
 
 Se considera externa. Usa `--local` solo si el modelo corre en una computadora de la empresa.
 
@@ -129,19 +154,40 @@ limitado. Respalda también `.env`, aparte.
 
 ## Restaurar
 
-**Reemplaza todo lo que haya en el cerebro.** En una computadora nueva, instala primero. Con los dos
-archivos en esta carpeta:
+Reemplaza lo que haya en el cerebro. En una computadora nueva, instala primero. Pon los dos archivos
+del respaldo en esta carpeta.
 
-```
-docker compose stop cerebro
-docker compose cp cerebro.dump db:/tmp/cerebro.dump
-docker compose exec db dropdb -U postgres --force cerebro
-docker compose exec db createdb -U postgres cerebro
-docker compose exec db pg_restore -U postgres -d cerebro --exit-on-error /tmp/cerebro.dump
-docker compose exec db rm /tmp/cerebro.dump
-docker run --rm -v cerebro_originales:/datos -v "${PWD}:/respaldo:ro" ubuntu:24.04 tar -C /datos -xzpf /respaldo/originales.tgz
-docker compose up -d --wait
-```
+1. Carga el respaldo aparte, sin tocar lo que hay:
+
+   ```
+   docker compose stop cerebro
+   docker compose cp cerebro.dump db:/tmp/cerebro.dump
+   docker compose exec db createdb -U postgres cerebro_nueva
+   docker compose exec db pg_restore -U postgres -d cerebro_nueva --exit-on-error /tmp/cerebro.dump
+   ```
+
+   **Si algo falla, detente aquí.** Tu cerebro sigue igual: enciéndelo con
+   `docker compose start cerebro`, y antes de volver a intentar borra la copia a medias con
+   `docker compose exec db dropdb -U postgres cerebro_nueva`.
+
+2. Si no hubo errores, cámbiala por la actual, que se conserva como `cerebro_anterior`:
+
+   ```
+   docker compose exec db psql -U postgres -v ON_ERROR_STOP=1 -1 -c "ALTER DATABASE cerebro RENAME TO cerebro_anterior" -c "ALTER DATABASE cerebro_nueva RENAME TO cerebro"
+   docker run --rm -v cerebro_originales:/datos -v "${PWD}:/respaldo:ro" ubuntu:24.04 tar -C /datos -xzpf /respaldo/originales.tgz
+   docker compose up -d --wait
+   ```
+
+3. **Revisa `token lista` y `sujeto lista` antes de volver a publicarlo.** Un respaldo trae los
+   permisos de ese día: vuelven los tokens revocados después, si no han vencido, y las áreas que ya
+   habías quitado.
+
+4. Cuando compruebes que todo está bien, borra lo que sobra:
+
+   ```
+   docker compose exec db dropdb -U postgres cerebro_anterior
+   docker compose exec db rm /tmp/cerebro.dump
+   ```
 
 ## Qué se registra
 

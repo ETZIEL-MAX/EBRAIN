@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{Method, StatusCode, Uri};
@@ -25,6 +26,10 @@ const PARAMETROS: [&str; 4] = ["q", "tipo", "titulo", "area"];
 /// Cuántas escrituras ocurren a la vez y cuántos renglones lleva cada una como máximo.
 const A_LA_VEZ: usize = 2;
 const JUNTOS: usize = 500;
+/// Cuántos renglones pueden esperar su turno.
+pub const EN_ESPERA: usize = 2_000;
+/// Lo más que se espera a que quede guardado.
+const ESPERA: Duration = Duration::from_secs(5);
 
 /// La causa ya quedó en el registro del servidor.
 #[derive(Debug)]
@@ -59,10 +64,25 @@ impl Registro {
         }
     }
 
-    /// Termina cuando ya quedó guardado.
+    /// Termina cuando ya quedó guardado, o con error si no se pudo a tiempo.
     pub async fn registrar(&self, renglon: Renglon) -> Result<(), SinRegistro> {
-        let (avisar, mut aviso) = oneshot::channel();
-        self.pendientes().push((renglon, avisar));
+        let (avisar, aviso) = oneshot::channel();
+        {
+            let mut pendientes = self.pendientes();
+            if pendientes.len() >= EN_ESPERA {
+                return Err(SinRegistro);
+            }
+            pendientes.push((renglon, avisar));
+        }
+        tokio::time::timeout(ESPERA, self.esperar(aviso))
+            .await
+            .unwrap_or(Err(SinRegistro))
+    }
+
+    async fn esperar(
+        &self,
+        mut aviso: oneshot::Receiver<Result<(), SinRegistro>>,
+    ) -> Result<(), SinRegistro> {
         loop {
             let lugar = tokio::select! {
                 biased;
@@ -71,6 +91,8 @@ impl Registro {
             };
             let juntos: Vec<Pendiente> = {
                 let mut pendientes = self.pendientes();
+                // A quien ya no espera se le contestó que no: su renglón diría lo contrario.
+                pendientes.retain(|(_, avisar)| !avisar.is_closed());
                 let cuantos = pendientes.len().min(JUNTOS);
                 pendientes.drain(..cuantos).collect()
             };
@@ -93,7 +115,7 @@ impl Registro {
         let (renglones, avisos): (Vec<_>, Vec<_>) = juntos.into_iter().unzip();
         let todos = self.escribir(&renglones).await;
         // Si uno no se puede guardar, los demás no tienen la culpa.
-        let por_separado = renglones.len() > 1 && matches!(todos, Err(sqlx::Error::Database(_)));
+        let por_separado = renglones.len() > 1 && todos.as_ref().is_err_and(es_de_los_datos);
         for (renglon, avisar) in renglones.iter().zip(avisos) {
             let guardado = if por_separado {
                 self.escribir(std::slice::from_ref(renglon)).await
@@ -120,10 +142,7 @@ impl Registro {
         let sujetos: Vec<Option<Uuid>> = renglones.iter().map(|r| r.sujeto).collect();
         let acciones: Vec<&str> = renglones.iter().map(|r| r.accion.as_str()).collect();
         let resultados: Vec<&str> = renglones.iter().map(|r| r.resultado.as_str()).collect();
-        let detalles: Vec<String> = renglones
-            .iter()
-            .map(|r| guardable(&r.detalle).to_string())
-            .collect();
+        let detalles: Vec<String> = renglones.iter().map(|r| r.detalle.to_string()).collect();
         sqlx::query(
             "INSERT INTO auditoria (id, sujeto_id, accion, resultado, detalle)
              SELECT id, sujeto, accion, resultado, detalle::jsonb
@@ -139,6 +158,12 @@ impl Registro {
         .await?;
         Ok(())
     }
+}
+
+/// Si lo que falló fue un renglón, y no la base: valores inválidos (22) o restricciones (23).
+fn es_de_los_datos(error: &sqlx::Error) -> bool {
+    let codigo = error.as_database_error().and_then(|e| e.code());
+    codigo.is_some_and(|codigo| codigo.starts_with("22") || codigo.starts_with("23"))
 }
 
 /// Lo que se sabe de una petición mientras se atiende.
@@ -173,7 +198,9 @@ impl Notas {
     }
 
     pub fn dato(&self, nombre: &str, valor: impl Into<Value>) {
-        self.abrir().detalle.insert(nombre.to_owned(), valor.into());
+        // Desde aquí, para no retener textos enormes mientras espera.
+        let valor = guardable(&valor.into());
+        self.abrir().detalle.insert(nombre.to_owned(), valor);
     }
 }
 

@@ -192,11 +192,40 @@ async fn pedir_de_todos(c: &Cliente, e: &Empresa) -> Respuestas {
 
 #[tokio::test]
 async fn secreto_no_aparece() {
+    // El recorrido también manda documentos a la papelera. Con una base para cada quien, todos lo
+    // hacen sobre un cerebro completo.
+    futures_util::future::join_all((0..4).map(|quien| async move {
+        let b = base_de_prueba().await;
+        let e = empresa(&b).await;
+        sembrar_secreto(&b, &e).await;
+        let (sujeto, suyo) = [
+            (e.ana_ventas, &e.cotizacion),
+            (e.beto_compras, &e.factura),
+            (e.luis_ventas, &e.cotizacion),
+            (e.ia_ventas, &e.cotizacion),
+        ][quien];
+        let c = cliente(&b, sujeto).await;
+        // Lo suyo sí lo ve: el recorrido no pasa por estar vacío.
+        for ruta in [
+            format!("/api/fragmentos/{}", suyo.fragmento),
+            format!("/api/nodos/{}/vecinos", e.nodo_comun),
+        ] {
+            let (codigo, cuerpo) = c.get(&ruta).await;
+            assert_eq!(codigo, StatusCode::OK, "{quien} {ruta}: {cuerpo}");
+        }
+        let respuestas = pedir_de_todos(&c, &e).await;
+        assert_eq!(con_el_secreto(&respuestas), [""; 0], "{quien}");
+    }))
+    .await;
+}
+
+/// Quien sí puede verlo lo encuentra por todas partes: el recorrido de arriba llega hasta él.
+#[tokio::test]
+async fn el_recorrido_llega_al_secreto() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     sembrar_secreto(&b, &e).await;
 
-    // Quien sí puede verlo lo encuentra por todas partes: el recorrido llega hasta él.
     let del_dueno = cliente(&b, e.dueno).await;
     let mut suyas = buscar_todo(&del_dueno).await;
     for ruta in [
@@ -210,11 +239,6 @@ async fn secreto_no_aparece() {
         suyas.push((ruta, codigo, cuerpo));
     }
     assert!(con_el_secreto(&suyas).len() >= 8);
-
-    for sujeto in [e.ana_ventas, e.beto_compras, e.luis_ventas, e.ia_ventas] {
-        let respuestas = pedir_de_todos(&cliente(&b, sujeto).await, &e).await;
-        assert_eq!(con_el_secreto(&respuestas), [""; 0]);
-    }
 }
 
 /// Si las reglas de la base se rompieran, el recorrido de arriba sí lo notaría.

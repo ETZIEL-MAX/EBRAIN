@@ -17,6 +17,9 @@ use crate::turnos::TurnoDeLectura;
 /// aunque quien preguntó ya se haya ido.
 const LECTURA_MAXIMA: &str = "3s";
 
+/// Lo que puede durar cada escritura del registro, aunque la tabla esté ocupada.
+const REGISTRO_MAXIMO: &str = "3s";
+
 /// Una reserva por usuario limitado. Aquí nunca entran el administrador ni el gestor.
 #[derive(Clone)]
 pub struct Bases {
@@ -169,10 +172,14 @@ pub(crate) async fn reserva(config: &Config, usuario: Usuario) -> anyhow::Result
         Usuario::Lector => config.conexiones_de_lectura,
         _ => config.conexiones_por_reserva,
     };
+    let mut opciones = config.conexion(usuario)?;
+    if let Usuario::Auditor = usuario {
+        opciones = opciones.options([("statement_timeout", REGISTRO_MAXIMO)]);
+    }
     PgPoolOptions::new()
         .max_connections(conexiones)
         .acquire_timeout(Duration::from_secs(5))
-        .connect_with(config.conexion(usuario)?)
+        .connect_with(opciones)
         .await
         .with_context(|| format!("no se pudo entrar a la base como {}", usuario.nombre()))
 }
