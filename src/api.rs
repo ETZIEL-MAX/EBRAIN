@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::apuntes::{self, Activos, Agregado, Apunte, NuevoApunte};
-use crate::auditoria::{Notas, con_registro};
+use crate::auditoria::{Entrega, Notas, con_registro};
 use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
 use crate::db::Bases;
@@ -333,12 +333,12 @@ async fn contexto_md(
     let lectura = |contexto: Contexto, sesion: Sesion| async move {
         Ok(apuntes::contexto_md(&contexto, &sesion).await?)
     };
-    let Json(md) = sesion.leer(contexto, lectura).await?;
+    let Json(archivo) = sesion.leer(contexto, lectura).await?;
     let cabeceras = [
         (CONTENT_TYPE, "text/markdown; charset=utf-8"),
         (CONTENT_DISPOSITION, "attachment; filename=\"contexto.md\""),
     ];
-    Ok((cabeceras, md))
+    Ok((cabeceras, archivo.texto))
 }
 
 async fn buscar_apuntes(
@@ -445,7 +445,7 @@ impl EnTurno {
         lectura: impl FnOnce(Contexto, Sesion) -> F,
     ) -> Result<Json<T>, ErrorApi>
     where
-        T: Send + 'static,
+        T: Entrega + Send + 'static,
         F: Future<Output = Result<T, ErrorApi>> + Send + 'static,
     {
         let paso = contexto.paso;
@@ -458,6 +458,9 @@ impl EnTurno {
         tokio::spawn(async move {
             let inicio = Instant::now();
             let resultado = lectura.await;
+            if let Ok(entrega) = &resultado {
+                self.notas.entregado(entrega.entregados());
+            }
             hasta_el_paso(propios.desde().unwrap_or(inicio), paso).await;
             propios.soltar();
             drop(self);

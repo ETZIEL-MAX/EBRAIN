@@ -6,7 +6,7 @@ description: Úsala cuando pregunten por algo de la empresa que pueda estar en s
 # Consultar el cerebro de la empresa
 
 El cerebro guarda los documentos de la empresa y cómo se conectan. Solo entrega lo que permite la
-llave con la que estás conectado. No puedes cambiar ni borrar nada.
+llave con la que estás conectado. No puedes cambiar ni borrar documentos.
 
 ## Pasos
 

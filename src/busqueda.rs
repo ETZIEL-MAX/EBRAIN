@@ -10,6 +10,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::auditoria::Entrega;
 use crate::contexto::Contexto;
 use crate::sesion::{ErrorSesion, Sesion};
 use crate::turnos::{Lectura, TurnoDeLectura};
@@ -79,6 +80,19 @@ pub struct FragmentoAbierto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aviso: Option<&'static str>,
     pub texto: String,
+}
+
+/// Los nodos salen de los mismos fragmentos.
+impl Entrega for Resultado {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.fichas.iter().map(|ficha| ficha.documento).collect()
+    }
+}
+
+impl Entrega for FragmentoAbierto {
+    fn entregados(&self) -> Vec<Uuid> {
+        vec![self.documento]
+    }
 }
 
 #[derive(Debug)]

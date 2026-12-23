@@ -74,7 +74,7 @@ impl Caso {
     }
 
     async fn md(&self, quien: Uuid) -> String {
-        contexto_md(&self.c, &sesion(quien)).await.unwrap()
+        contexto_md(&self.c, &sesion(quien)).await.unwrap().texto
     }
 
     /// Apuntes de Ana hechos hace esos días, con textos distintos de ese largo.

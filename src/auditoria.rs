@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::contexto::Contexto;
 use crate::db::Bases;
 use crate::error::ErrorApi;
-use crate::sesion::Sesion;
+use crate::sesion::{Sesion, TipoSujeto};
 
 /// Lo que se guarda de cada texto que manda quien pregunta, en caracteres.
 const TEXTO_MAXIMO: usize = 500;
@@ -40,6 +40,14 @@ pub struct Renglon {
     pub accion: String,
     pub resultado: String,
     pub detalle: Value,
+    /// El token de una IA y lo que recibió con él.
+    pub entregas: Option<(Uuid, Vec<Uuid>)>,
+}
+
+/// Lo que se le entrega a alguien, por sus identificadores: documentos, fragmentos o apuntes. Lo
+/// pide toda lectura, para que ninguna se quede sin anotar.
+pub trait Entrega {
+    fn entregados(&self) -> Vec<Uuid>;
 }
 
 /// Escribe con un usuario de base que solo puede agregar renglones aquí.
@@ -143,6 +151,12 @@ impl Registro {
         let acciones: Vec<&str> = renglones.iter().map(|r| r.accion.as_str()).collect();
         let resultados: Vec<&str> = renglones.iter().map(|r| r.resultado.as_str()).collect();
         let detalles: Vec<String> = renglones.iter().map(|r| r.detalle.to_string()).collect();
+        let (tokens, entregados): (Vec<Uuid>, Vec<Uuid>) = renglones
+            .iter()
+            .filter_map(|r| r.entregas.as_ref())
+            .flat_map(|(token, entregados)| entregados.iter().map(|id| (*token, *id)))
+            .unzip();
+        let mut tx = self.auditor.begin().await?;
         sqlx::query(
             "INSERT INTO auditoria (id, sujeto_id, accion, resultado, detalle)
              SELECT id, sujeto, accion, resultado, detalle::jsonb
@@ -154,9 +168,16 @@ impl Registro {
         .bind(acciones)
         .bind(resultados)
         .bind(detalles)
-        .execute(&self.auditor)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        if !tokens.is_empty() {
+            sqlx::query("SELECT anotar_entregas($1, $2)")
+                .bind(tokens)
+                .bind(entregados)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
     }
 }
 
@@ -177,6 +198,9 @@ struct Contenido {
     /// Si no es el de la respuesta HTTP: MCP avisa casi todos sus errores con un 200.
     resultado: Option<StatusCode>,
     detalle: Map<String, Value>,
+    /// Solo si es de una IA: lo que anota una persona no hereda nada.
+    token_de_ia: Option<Uuid>,
+    entregados: Vec<Uuid>,
 }
 
 impl Notas {
@@ -185,7 +209,11 @@ impl Notas {
     }
 
     pub fn quien(&self, sesion: &Sesion) {
-        self.abrir().sujeto = Some(sesion.sujeto);
+        {
+            let mut contenido = self.abrir();
+            contenido.sujeto = Some(sesion.sujeto);
+            contenido.token_de_ia = (sesion.tipo == TipoSujeto::Ia).then_some(sesion.token);
+        }
         self.dato("token", sesion.token.to_string());
     }
 
@@ -195,6 +223,10 @@ impl Notas {
 
     pub fn resultado(&self, codigo: StatusCode) {
         self.abrir().resultado = Some(codigo);
+    }
+
+    pub fn entregado(&self, entregados: Vec<Uuid>) {
+        self.abrir().entregados = entregados;
     }
 
     pub fn dato(&self, nombre: &str, valor: impl Into<Value>) {
@@ -223,6 +255,7 @@ pub async fn con_registro(
             accion: notas.accion,
             resultado: resultado.as_str().to_owned(),
             detalle: Value::Object(notas.detalle),
+            entregas: notas.token_de_ia.map(|token| (token, notas.entregados)),
         };
         contexto
             .registro

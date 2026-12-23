@@ -386,6 +386,10 @@ async fn nada_cambia_por_mcp() {
     let [(habia, _), (hay, _)] =
         [&mut antes, &mut despues].map(|tablas| tablas.remove("auditoria").unwrap());
     assert_eq!(hay - habia, llamadas);
+    // La otra que lleva la cuenta: lo que recibió, que solo son identificadores.
+    let [(habia, _), (hay, _)] =
+        [&mut antes, &mut despues].map(|tablas| tablas.remove("entregas").unwrap());
+    assert!(habia == 0 && hay > 0);
     assert_eq!(antes, despues);
 }
 

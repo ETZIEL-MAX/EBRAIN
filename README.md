@@ -119,8 +119,9 @@ En Claude Code:
 claude mcp add --transport http cerebro http://127.0.0.1:8090/mcp --header "Authorization: Bearer <token>"
 ```
 
-La carpeta `skills/cerebro-consultar` le enseña a buscar con sinónimos y a citar. Cópiala a
-`.claude/skills/` de tu proyecto o de tu usuario. Es opcional: lo esencial llega por MCP.
+En `skills/` hay dos carpetas: `cerebro-consultar` le enseña a buscar con sinónimos y a citar, y
+`cerebro-contexto`, a recordar entre sesiones. Cópialas a `.claude/skills/` de tu proyecto o de tu
+usuario. Son opcionales: lo esencial llega por MCP.
 
 ### Fuera de esta computadora
 

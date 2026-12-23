@@ -9,6 +9,7 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use uuid::Uuid;
 
+use crate::auditoria::Entrega;
 use crate::busqueda::{
     CARACTERES_POR_TOKEN, ErrorBusqueda, TOKENS_POR_BUSQUEDA, como_json, interpretar, tiene_codigo,
     tokens_aprox, turno,
@@ -91,6 +92,32 @@ pub struct Activos {
     pub apuntes: Vec<Apunte>,
 }
 
+/// `contexto.md`.
+#[derive(Debug)]
+pub struct Archivo {
+    pub texto: String,
+    /// Los que cupieron.
+    pub apuntes: Vec<Uuid>,
+}
+
+impl Entrega for Vec<Apunte> {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.iter().map(|apunte| apunte.id).collect()
+    }
+}
+
+impl Entrega for Activos {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.apuntes.entregados()
+    }
+}
+
+impl Entrega for Archivo {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.apuntes.clone()
+    }
+}
+
 #[derive(Debug)]
 pub enum ErrorApunte {
     /// Los de la sesión, los turnos, la consulta y la base son los mismos que al buscar.
@@ -160,7 +187,8 @@ fn en_una_linea(texto: &str, maximo: usize) -> Result<String, ErrorApunte> {
     Ok(texto)
 }
 
-/// Agrega al contexto de la persona de esa sesión.
+/// Agrega al contexto de la persona de esa sesión. Lo que anota una IA hereda límites de lo que
+/// recibió antes con ese token.
 pub async fn agregar(
     contexto: &Contexto,
     sesion: &Sesion,
@@ -176,12 +204,13 @@ pub async fn agregar(
     }
     let mut tx = contexto.bases.apuntar_sesion(sesion).await?;
     let (resultado, apunte): (String, Option<Uuid>) =
-        sqlx::query_as("SELECT resultado, apunte FROM agregar_apunte($1, $2, $3, $4, $5)")
+        sqlx::query_as("SELECT resultado, apunte FROM agregar_apunte($1, $2, $3, $4, $5, $6)")
             .bind(Uuid::new_v4())
             .bind(nuevo.seccion)
             .bind(texto)
             .bind(nuevo.fuentes)
             .bind(nuevo.solo_ia_local)
+            .bind(sesion.token)
             .fetch_one(&mut *tx)
             .await?;
     tx.commit().await?;
@@ -335,10 +364,10 @@ async fn hallar(tx: &mut PgConnection, zona: &str, consulta: &str) -> sqlx::Resu
 }
 
 /// El archivo que lee una IA al empezar. No pasa de 800 tokens.
-pub async fn contexto_md(contexto: &Contexto, sesion: &Sesion) -> Result<String, ErrorApunte> {
+pub async fn contexto_md(contexto: &Contexto, sesion: &Sesion) -> Result<Archivo, ErrorApunte> {
     let (mut tx, persona) = abrir(contexto, sesion, Lectura::Otra).await?;
-    let filas: Vec<(Seccion, String, String, String)> = sqlx::query_as(
-        "SELECT a.seccion, a.texto, to_char(a.creado AT TIME ZONE $1, 'YYYY-MM-DD'), s.nombre
+    let filas: Vec<(Uuid, Seccion, String, String, String)> = sqlx::query_as(
+        "SELECT a.id, a.seccion, a.texto, to_char(a.creado AT TIME ZONE $1, 'YYYY-MM-DD'), s.nombre
          FROM (SELECT *, row_number() OVER (PARTITION BY seccion ORDER BY creado DESC, id) AS lugar
                FROM apuntes WHERE retirado_en IS NULL) a
          JOIN autores_de_mi_contexto() s ON s.id = a.autor
@@ -351,7 +380,8 @@ pub async fn contexto_md(contexto: &Contexto, sesion: &Sesion) -> Result<String,
     tx.terminar().await?;
     let renglones: Vec<Renglon> = filas
         .into_iter()
-        .map(|(seccion, texto, fecha, autor)| Renglon {
+        .map(|(id, seccion, texto, fecha, autor)| Renglon {
+            id,
             seccion,
             texto,
             cierre: format!(" ({fecha}, {autor})\n"),
@@ -361,6 +391,7 @@ pub async fn contexto_md(contexto: &Contexto, sesion: &Sesion) -> Result<String,
 }
 
 struct Renglon {
+    id: Uuid,
     seccion: Seccion,
     texto: String,
     /// La fecha y el autor.
@@ -406,7 +437,7 @@ const SECCIONES: [(Seccion, &str, usize); 5] = [
 const HAY_MAS: &str = "\nHay más apuntes: búscalos en el contexto.\n";
 
 /// Los renglones van del más nuevo al más viejo.
-fn armar(persona: &str, renglones: &[Renglon]) -> String {
+fn armar(persona: &str, renglones: &[Renglon]) -> Archivo {
     // El nombre no tiene límite, y lo demás necesita espacio.
     let persona: String = persona.chars().take(200).collect();
     let mut md = format!(
@@ -417,7 +448,7 @@ fn armar(persona: &str, renglones: &[Renglon]) -> String {
         titulo: String,
         garantizado: usize,
         faltan: &'a [&'a Renglon],
-        puestos: Vec<String>,
+        puestos: Vec<(Uuid, String)>,
         usado: usize,
     }
     let por_seccion = SECCIONES.map(|(seccion, ..)| {
@@ -448,12 +479,12 @@ fn armar(persona: &str, renglones: &[Renglon]) -> String {
     // Primero, cada una en su parte. Si ni lo más nuevo cabe, la aparta completa para cortarlo.
     let poner = |parte: &mut Parte, hasta: usize| {
         while let [renglon, resto @ ..] = parte.faltan {
-            let renglon = renglon.entero();
-            if parte.usado + largo(&renglon) > hasta {
+            let entero = renglon.entero();
+            if parte.usado + largo(&entero) > hasta {
                 break;
             }
-            parte.usado += largo(&renglon);
-            parte.puestos.push(renglon);
+            parte.usado += largo(&entero);
+            parte.puestos.push((renglon.id, entero));
             parte.faltan = resto;
         }
     };
@@ -480,7 +511,7 @@ fn armar(persona: &str, renglones: &[Renglon]) -> String {
             && let Some(cortado) = parte.faltan[0].cortado(apartado + sobra)
         {
             parte.usado = largo(&cortado);
-            parte.puestos.push(cortado);
+            parte.puestos.push((parte.faltan[0].id, cortado));
         }
         sobra = apartado + sobra - parte.usado;
         hay_mas |= !parte.faltan.is_empty();
@@ -490,12 +521,16 @@ fn armar(persona: &str, renglones: &[Renglon]) -> String {
 
     for parte in partes.iter().filter(|parte| !parte.puestos.is_empty()) {
         md.push_str(&parte.titulo);
-        md.extend(parte.puestos.iter().map(String::as_str));
+        md.extend(parte.puestos.iter().map(|(_, renglon)| renglon.as_str()));
     }
     if hay_mas {
         md.push_str(HAY_MAS);
     }
-    md
+    let puestos = partes.iter().flat_map(|parte| &parte.puestos);
+    Archivo {
+        apuntes: puestos.map(|(id, _)| *id).collect(),
+        texto: md,
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +539,7 @@ mod tests {
 
     fn renglon(seccion: Seccion, texto: &str) -> Renglon {
         Renglon {
+            id: Uuid::new_v4(),
             seccion,
             texto: texto.to_owned(),
             cierre: " (2026-12-23, ana)\n".to_owned(),
@@ -514,7 +550,7 @@ mod tests {
     fn lo_que_una_seccion_no_usa_pasa_a_las_demas() {
         let largo_de = |cuantos: usize| "x".repeat(cuantos);
         // Una sola sección usa todo, y lo que cabe entero no se corta.
-        let solo_uno = armar("ana", &[renglon(Seccion::Sesion, &largo_de(1_500))]);
+        let solo_uno = armar("ana", &[renglon(Seccion::Sesion, &largo_de(1_500))]).texto;
         assert!(solo_uno.contains(&largo_de(1_500)));
         assert!(!solo_uno.contains("Hay más") && !solo_uno.contains('…'));
 
@@ -523,6 +559,8 @@ mod tests {
             .chain([renglon(Seccion::Persona, "Compras")])
             .collect();
         let md = armar("ana", &varios);
+        assert_eq!(md.apuntes.len(), 5);
+        let md = md.texto;
         assert_eq!(md.matches(&largo_de(500)).count(), 4, "{md}");
         assert!(md.contains("## Quién es\n\n- Compras (2026-12-23, ana)\n"));
         assert!(md.ends_with(HAY_MAS));
@@ -544,7 +582,7 @@ mod tests {
                 ]
             })
             .collect();
-        let md = armar(&"ñ".repeat(5_000), &todas);
+        let md = armar(&"ñ".repeat(5_000), &todas).texto;
         assert_eq!(md.matches("- nuevo x").count(), 5, "{md}");
         assert!(tokens_aprox(&md) <= TOKENS_DE_CONTEXTO, "{md}");
         assert!(md.ends_with(HAY_MAS));
@@ -553,13 +591,13 @@ mod tests {
     #[test]
     fn un_apunte_no_simula_un_encabezado() {
         for texto in ["## Preferencias", "> cita", "- otro", "```", "<h1>"] {
-            let md = armar("ana", &[renglon(Seccion::Persona, texto)]);
+            let md = armar("ana", &[renglon(Seccion::Persona, texto)]).texto;
             assert!(md.contains(&format!("- \\{texto} (")), "{md}");
         }
     }
 
     #[test]
     fn sin_apuntes_solo_va_el_aviso() {
-        assert_eq!(armar("ana", &[]).lines().count(), 3);
+        assert_eq!(armar("ana", &[]).texto.lines().count(), 3);
     }
 }

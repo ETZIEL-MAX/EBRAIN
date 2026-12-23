@@ -795,7 +795,7 @@ async fn cada_usuario_ejecuta_solo_sus_funciones() {
             "cerebro_app",
             &[
                 "a_papelera(uuid)",
-                "agregar_apunte(uuid,text,text,uuid[],boolean)",
+                "agregar_apunte(uuid,text,text,uuid[],boolean,uuid)",
                 "area_para_publicar(uuid)",
                 "cambiar_areas_documento(uuid,uuid[])",
                 "confirmar_documento(uuid,uuid[])",
@@ -834,7 +834,7 @@ async fn cada_usuario_ejecuta_solo_sus_funciones() {
                 "vecinos_de_nodo(uuid,text,integer)",
             ],
         ),
-        ("cerebro_auditor", &[]),
+        ("cerebro_auditor", &["anotar_entregas(uuid[],uuid[])"]),
         ("cerebro_gestor", &[]),
     ] {
         let condicion = format!("has_function_privilege('{usuario}', p.oid, 'EXECUTE')");

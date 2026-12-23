@@ -41,6 +41,16 @@ CREATE TABLE apunte_areas (
 );
 CREATE INDEX ON apunte_areas (area_id);
 
+-- Lo que recibió cada IA con cada token: documentos, fragmentos y apuntes. MCP no tiene sesiones,
+-- así que hacen sus veces las últimas 12 horas.
+CREATE TABLE entregas (
+    token_id  uuid NOT NULL REFERENCES tokens ON DELETE CASCADE,
+    entregado uuid NOT NULL,
+    momento   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (token_id, entregado)
+);
+ALTER TABLE entregas ENABLE ROW LEVEL SECURITY;
+
 -- Como en 0002: EXPLAIN estima con los valores de toda la tabla, sin aplicar RLS.
 ALTER TABLE apuntes ALTER texto SET STATISTICS 0, ALTER tsv SET STATISTICS 0;
 
@@ -127,6 +137,68 @@ ALTER TABLE apunte_areas ENABLE ROW LEVEL SECURITY;
 GRANT EXECUTE ON FUNCTION apuntes_visibles(), autores_de_mi_contexto(), nombre_de_mi_persona()
     TO cerebro_lector;
 
+-- Herencia
+
+-- El renglón n de cada lista va con el n de la otra. En orden, para que dos escrituras a la vez no
+-- se bloqueen entre sí; por lo mismo, al limpiar no se espera por nada.
+CREATE FUNCTION anotar_entregas(tokens uuid[], cosas uuid[]) RETURNS void
+    LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+        INSERT INTO entregas (token_id, entregado)
+        SELECT DISTINCT * FROM unnest(tokens, cosas) ORDER BY 1, 2
+        ON CONFLICT (token_id, entregado) DO UPDATE SET momento = now();
+
+        DELETE FROM entregas e
+        USING (
+            SELECT token_id, entregado FROM entregas
+            WHERE token_id = ANY (tokens) AND momento <= now() - interval '12 hours'
+            FOR UPDATE SKIP LOCKED
+        ) viejas
+        WHERE (e.token_id, e.entregado) = (viejas.token_id, viejas.entregado)
+    $$;
+GRANT EXECUTE ON FUNCTION anotar_entregas(uuid[], uuid[]) TO cerebro_auditor;
+
+-- Lo que hereda un apunte de lo que se recibió con ese token. De un apunte recibido cuentan sus
+-- fuentes y sus áreas: si no, bastaría leerlo y volver a anotarlo.
+CREATE FUNCTION herencia(con_token uuid, OUT heredadas uuid[], OUT solo_local boolean)
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+        WITH recibido AS MATERIALIZED (
+            SELECT entregado AS id FROM entregas
+            WHERE token_id = con_token AND momento > now() - interval '12 hours'
+        ),
+        documentos_recibidos AS (
+            SELECT id FROM documentos WHERE id IN (SELECT id FROM recibido)
+            UNION
+            SELECT documento_id FROM fragmentos WHERE id IN (SELECT id FROM recibido)
+            UNION
+            SELECT documento_id FROM apunte_fuentes WHERE apunte_id IN (SELECT id FROM recibido)
+        ),
+        sus_areas AS MATERIALIZED (
+            SELECT da.documento_id, da.area_id, da.area_id IN (SELECT mis_areas()) AS mia
+            FROM documentos_recibidos d JOIN documento_areas da ON da.documento_id = d.id
+        ),
+        de_apuntes AS MATERIALIZED (
+            SELECT area_id FROM apunte_areas WHERE apunte_id IN (SELECT id FROM recibido)
+        )
+        SELECT ARRAY(
+                   -- Del documento, las áreas por las que se ve. Si ya no se ve, todas.
+                   SELECT area_id FROM sus_areas s
+                   WHERE mia OR NOT EXISTS (
+                       SELECT FROM sus_areas otra WHERE otra.documento_id = s.documento_id AND otra.mia
+                   )
+                   UNION
+                   SELECT area_id FROM de_apuntes
+               ),
+               EXISTS (
+                   SELECT FROM areas a WHERE a.solo_ia_local
+                     AND (a.id IN (SELECT area_id FROM sus_areas)
+                          OR a.id IN (SELECT area_id FROM de_apuntes))
+               ) OR EXISTS (
+                   SELECT FROM apuntes WHERE id IN (SELECT id FROM recibido) AND apuntes.solo_ia_local
+               )
+    $$;
+
 -- Cambios. Los de una misma persona van uno por uno: así los topes se cumplen y no se repite un
 -- apunte aunque dos IA agreguen a la vez.
 
@@ -140,13 +212,14 @@ CREATE FUNCTION contexto_lleno(quien uuid) RETURNS boolean
 
 -- `apunte` es el nuevo, o el que ya decía lo mismo.
 CREATE FUNCTION agregar_apunte(
-    nuevo uuid, en text, contenido text, basado_en uuid[], solo_local boolean,
+    nuevo uuid, en text, contenido text, basado_en uuid[], solo_local boolean, con_token uuid,
     OUT resultado text, OUT apunte uuid
 )
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
     DECLARE
         quien uuid := mi_persona();
+        hereda record;
     BEGIN
         IF quien IS NULL THEN
             resultado := 'sin_persona';
@@ -155,6 +228,9 @@ CREATE FUNCTION agregar_apunte(
             resultado := 'no_encontrado';
             RETURN;
         END IF;
+        SELECT * INTO hereda FROM herencia(con_token);
+        -- Aunque diga la fuente: pudo mezclar lo que leyó en otra parte.
+        solo_local := solo_local OR hereda.solo_local;
         PERFORM turno_del_contexto(quien);
         SELECT a.id INTO apunte
         FROM apuntes a
@@ -177,6 +253,10 @@ CREATE FUNCTION agregar_apunte(
             VALUES (nuevo, nuevo, quien, en, contenido, sujeto_actual(), solo_local);
             INSERT INTO apunte_fuentes (apunte_id, documento_id)
             SELECT DISTINCT nuevo, unnest(basado_en);
+            IF cardinality(basado_en) = 0 THEN
+                INSERT INTO apunte_areas (apunte_id, area_id)
+                SELECT nuevo, unnest(hereda.heredadas);
+            END IF;
             resultado := 'hecho';
             apunte := nuevo;
         END IF;
@@ -266,6 +346,6 @@ CREATE FUNCTION restaurar_apunte(cual uuid) RETURNS text
     $$;
 
 GRANT EXECUTE ON FUNCTION
-    agregar_apunte(uuid, text, text, uuid[], boolean), corregir_apunte(uuid, uuid, text),
+    agregar_apunte(uuid, text, text, uuid[], boolean, uuid), corregir_apunte(uuid, uuid, text),
     retirar_apunte(uuid), restaurar_apunte(uuid)
     TO cerebro_app;

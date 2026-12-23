@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use crate::auditoria::Entrega;
 use crate::busqueda::{como_json, recortar, tiene_codigo, tokens_aprox};
 use crate::contexto::Contexto;
 use crate::db::EnLectura;
@@ -420,6 +421,15 @@ pub struct FichaNodo {
     pub tipo: String,
     pub otros_nombres: Vec<String>,
     pub menciones: Vec<Mencion>,
+    /// Los fragmentos de donde salen los nombres y las menciones.
+    #[serde(skip)]
+    pub fuentes: Vec<Uuid>,
+}
+
+impl Entrega for FichaNodo {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.fuentes.clone()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -447,6 +457,18 @@ pub struct Vecino {
     pub sentido: Sentido,
     /// Fragmentos que la prueban, del más reciente al más antiguo.
     pub pruebas: Vec<Uuid>,
+    /// El fragmento de donde sale el nombre.
+    #[serde(skip)]
+    pub fuente: Uuid,
+}
+
+impl Entrega for Vecinos {
+    fn entregados(&self) -> Vec<Uuid> {
+        let vecinos = self.vecinos.iter();
+        vecinos
+            .flat_map(|vecino| vecino.pruebas.iter().chain([&vecino.fuente]).copied())
+            .collect()
+    }
 }
 
 /// Del nodo por el que se pregunta hacia el vecino, o al revés.
@@ -522,6 +544,7 @@ pub async fn ver_ficha(
     .await?;
     tx.terminar().await?;
 
+    let fuentes: Vec<Uuid> = filas.iter().map(|fila| fila.fragmento).collect();
     let (nombres, menciones): (Vec<Fila>, Vec<Fila>) = filas.into_iter().partition(|f| f.es_nombre);
     let Some((principal, otros)) = nombres.split_first() else {
         return Ok(None);
@@ -539,6 +562,7 @@ pub async fn ver_ficha(
                 fecha: f.fecha.clone(),
             })
             .collect(),
+        fuentes: fuentes.clone(),
     };
     let ficha = MEDIDAS_DE_FICHA
         .into_iter()
@@ -592,8 +616,8 @@ pub async fn vecinos(
     } else {
         conexiones.iter().map(|(vecino, ..)| *vecino).collect()
     };
-    let nombres: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT n.nodo, m.nombre_visto, n.tipo
+    let nombres: Vec<(Uuid, String, String, Uuid)> = sqlx::query_as(
+        "SELECT n.nodo, m.nombre_visto, n.tipo, n.fragmento
          FROM nombres_de_nodos($1) n
          JOIN menciones m ON m.documento_id = n.documento AND m.nodo_id = n.nodo
                          AND m.fragmento_id = n.fragmento AND m.nombre_visto = n.nombre",
@@ -603,9 +627,9 @@ pub async fn vecinos(
     .await?;
     tx.terminar().await?;
 
-    let nombres: HashMap<Uuid, (String, String)> = nombres
+    let nombres: HashMap<Uuid, (String, String, Uuid)> = nombres
         .into_iter()
-        .map(|(id, nombre, tipo)| (id, (nombre, tipo)))
+        .map(|(id, nombre, tipo, fragmento)| (id, (nombre, tipo, fragmento)))
         .collect();
     if nombres.is_empty() {
         return Ok(None);
@@ -613,7 +637,7 @@ pub async fn vecinos(
     let vecinos = conexiones
         .into_iter()
         .filter_map(|(vecino, conexion, sale, pruebas)| {
-            let (nombre, tipo_nodo) = nombres.get(&vecino)?.clone();
+            let (nombre, tipo_nodo, fuente) = nombres.get(&vecino)?.clone();
             Some(Vecino {
                 nodo: vecino,
                 nombre,
@@ -621,6 +645,7 @@ pub async fn vecinos(
                 conexion,
                 sentido: if sale { Sentido::Sale } else { Sentido::Entra },
                 pruebas,
+                fuente,
             })
         })
         .collect();
