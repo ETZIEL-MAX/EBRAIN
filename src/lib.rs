@@ -10,6 +10,7 @@ pub mod documentos;
 pub mod error;
 pub mod fragmentar;
 pub mod grafo;
+pub mod lector;
 pub mod mcp;
 pub mod nombres;
 pub mod originales;

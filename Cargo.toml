@@ -3,6 +3,8 @@ name = "cerebro"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
+# El otro programa es el lector falso de las pruebas.
+default-run = "cerebro"
 publish = false
 
 [dependencies]
@@ -18,7 +20,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
-tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 

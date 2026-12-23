@@ -201,6 +201,7 @@ async fn roles_sin_privilegios() {
         ("cerebro_auditor", true),
         ("cerebro_gestor", true),
         ("cerebro_lector", true),
+        ("cerebro_obrero", true),
         ("cerebro_propietario", false),
     ]
     .map(|(nombre, entra)| (nombre.to_owned(), false, false, entra));

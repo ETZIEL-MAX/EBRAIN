@@ -275,7 +275,8 @@ async fn cada_usuario_tiene_solo_sus_concesiones() {
                              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                                AND has_column_privilege(rol, c.oid, a.attnum, p)))
                     END, ' ' ORDER BY p))
-         FROM unnest(ARRAY['cerebro_app', 'cerebro_auditor', 'cerebro_gestor', 'cerebro_lector'])
+         FROM unnest(ARRAY['cerebro_app', 'cerebro_auditor', 'cerebro_gestor', 'cerebro_lector',
+                           'cerebro_obrero'])
                   AS rol,
               pg_class c,
               unnest(ARRAY['DELETE', 'INSERT', 'MAINTAIN', 'REFERENCES', 'SELECT', 'TRIGGER',
@@ -840,6 +841,17 @@ async fn cada_usuario_ejecuta_solo_sus_funciones() {
         ),
         ("cerebro_auditor", &["anotar_entregas(uuid[],uuid[])"]),
         ("cerebro_gestor", &[]),
+        (
+            "cerebro_obrero",
+            &[
+                "aplazar_lectura(uuid)",
+                "devolver_lecturas(integer)",
+                "guardar_extraccion(uuid,jsonb)",
+                "guardar_fragmentos(uuid,uuid[],integer[],text[],text[])",
+                "terminar_lectura(uuid,text,text,text,boolean,integer)",
+                "tomar_lectura()",
+            ],
+        ),
     ] {
         let condicion = format!("has_function_privilege('{usuario}', p.oid, 'EXECUTE')");
         let mut funciones = funciones_que(&b, &condicion).await;

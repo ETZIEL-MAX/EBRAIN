@@ -576,7 +576,8 @@ mod tests {
         let bases = Bases {
             lector: reserva.clone(),
             app: reserva.clone(),
-            auditor: reserva,
+            auditor: reserva.clone(),
+            obrero: reserva,
         };
         Contexto::nuevo(bases, &Config::desde_variables(|_| None).unwrap())
     }

@@ -27,19 +27,23 @@ pub struct Bases {
     pub lector: PgPool,
     pub app: PgPool,
     pub auditor: PgPool,
+    /// Para leer los archivos que llegan.
+    pub obrero: PgPool,
 }
 
 impl Bases {
     pub async fn conectar(config: &Config) -> anyhow::Result<Self> {
-        let (lector, app, auditor) = tokio::try_join!(
+        let (lector, app, auditor, obrero) = tokio::try_join!(
             reserva(config, Usuario::Lector),
             reserva(config, Usuario::App),
             reserva(config, Usuario::Auditor),
+            reserva(config, Usuario::Obrero),
         )?;
         Ok(Self {
             lector,
             app,
             auditor,
+            obrero,
         })
     }
 

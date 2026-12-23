@@ -162,6 +162,7 @@ fn config_de(base: &str) -> Config {
         "CEREBRO_DB_PUERTO" => {
             Some(std::env::var("CEREBRO_PRUEBAS_PUERTO").unwrap_or_else(|_| "5435".to_owned()))
         }
+        "CEREBRO_LECTOR" => Some(env!("CARGO_BIN_EXE_lector_de_prueba").to_owned()),
         _ => nombre
             .starts_with("CEREBRO_CLAVE_")
             .then(|| "solo-para-pruebas".to_owned()),

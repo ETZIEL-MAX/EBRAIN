@@ -41,6 +41,7 @@ pub async fn roles(config: &Config) -> anyhow::Result<()> {
         Usuario::App,
         Usuario::Auditor,
         Usuario::Gestor,
+        Usuario::Obrero,
     ] {
         let clave: String = sqlx::query_scalar("SELECT quote_literal($1)")
             .bind(config.clave(usuario)?)

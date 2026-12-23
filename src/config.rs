@@ -19,15 +19,18 @@ pub enum Usuario {
     App,
     Auditor,
     Gestor,
+    /// Lee los archivos que llegan. Solo puede llamar a sus funciones.
+    Obrero,
 }
 
 impl Usuario {
-    const TODOS: [Self; 5] = [
+    const TODOS: [Self; 6] = [
         Self::Admin,
         Self::Lector,
         Self::App,
         Self::Auditor,
         Self::Gestor,
+        Self::Obrero,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -37,6 +40,7 @@ impl Usuario {
             Self::App => "cerebro_app",
             Self::Auditor => "cerebro_auditor",
             Self::Gestor => "cerebro_gestor",
+            Self::Obrero => "cerebro_obrero",
         }
     }
 
@@ -47,6 +51,7 @@ impl Usuario {
             Self::App => "CEREBRO_CLAVE_APP",
             Self::Auditor => "CEREBRO_CLAVE_AUDITOR",
             Self::Gestor => "CEREBRO_CLAVE_GESTOR",
+            Self::Obrero => "CEREBRO_CLAVE_OBRERO",
         }
     }
 }
@@ -62,6 +67,8 @@ pub struct Config {
     pub hosts: Vec<String>,
     /// Carpeta donde se guardan los archivos originales.
     pub datos: PathBuf,
+    /// El programa que lee los archivos.
+    pub lector: PathBuf,
     /// Para la fecha que se muestra de cada archivo.
     pub zona_horaria: String,
     /// Conexiones HTTP abiertas a la vez.
@@ -101,6 +108,7 @@ impl Config {
             )?,
             hosts: nombres_publicos(&texto("CEREBRO_HOSTS", ""))?,
             datos: texto("CEREBRO_DATOS", "datos").into(),
+            lector: leer("CEREBRO_LECTOR").map_or_else(junto_a_este, PathBuf::from),
             zona_horaria: texto("CEREBRO_ZONA_HORARIA", "America/Mexico_City"),
             conexiones_maximas: interpretar(
                 "CEREBRO_CONEXIONES",
@@ -136,6 +144,15 @@ impl Config {
             .password(self.clave(usuario)?)
             .database(&self.base))
     }
+}
+
+/// Los dos programas se instalan en la misma carpeta.
+fn junto_a_este() -> PathBuf {
+    let nombre = format!("cerebro-lector{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe().map_or_else(
+        |_| nombre.clone().into(),
+        |este| este.with_file_name(&nombre),
+    )
 }
 
 /// Separados por comas, cada uno con su puerto o sin él. Uno mal escrito nunca coincidiría con
@@ -185,10 +202,16 @@ mod tests {
             ("CEREBRO_CLAVE_LECTOR", "a"),
             ("CEREBRO_CLAVE_APP", "b"),
             ("CEREBRO_CLAVE_AUDITOR", "c"),
+            ("CEREBRO_CLAVE_OBRERO", "d"),
         ])
         .unwrap();
 
-        for usuario in [Usuario::Lector, Usuario::App, Usuario::Auditor] {
+        for usuario in [
+            Usuario::Lector,
+            Usuario::App,
+            Usuario::Auditor,
+            Usuario::Obrero,
+        ] {
             assert!(config.conexion(usuario).is_ok());
         }
         let error = config.conexion(Usuario::Admin).unwrap_err().to_string();
@@ -202,6 +225,8 @@ mod tests {
         assert_eq!(config.puerto, 5434);
         assert_eq!(config.escucha.to_string(), "127.0.0.1:8090");
         assert_eq!(config.datos, PathBuf::from("datos"));
+        assert!(config.lector.is_absolute());
+        assert_eq!(config.lector.file_stem().unwrap(), "cerebro-lector");
         assert_eq!(config.zona_horaria, "America/Mexico_City");
         assert_eq!(config.conexiones_maximas.get(), 256);
         assert_eq!(config.paso, Duration::from_millis(100));
