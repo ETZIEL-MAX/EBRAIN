@@ -1,5 +1,6 @@
 pub mod administracion;
 pub mod api;
+pub mod apuntes;
 pub mod auditoria;
 pub mod busqueda;
 pub mod config;

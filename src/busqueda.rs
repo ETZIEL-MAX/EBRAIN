@@ -17,9 +17,9 @@ use crate::turnos::{Lectura, TurnoDeLectura};
 const FICHAS_MAXIMAS: i32 = 10;
 const NODOS_MAXIMOS: i32 = 5;
 const CONSULTA_MAXIMA: usize = 500;
-const TOKENS_POR_BUSQUEDA: usize = 1500;
+pub(crate) const TOKENS_POR_BUSQUEDA: usize = 1500;
 const TOKENS_POR_FRAGMENTO: usize = 800;
-const CARACTERES_POR_TOKEN: usize = 3;
+pub(crate) const CARACTERES_POR_TOKEN: usize = 3;
 
 /// Lo que se muestra del texto y del título, en caracteres. Si no cabe todo en el límite se
 /// prueba la medida siguiente.
@@ -151,7 +151,7 @@ pub async fn buscar(
     Ok(ajustar_resultado(&filas, &nodos))
 }
 
-async fn turno(
+pub(crate) async fn turno(
     contexto: &Contexto,
     sesion: &Sesion,
     lectura: Lectura,
@@ -224,7 +224,7 @@ async fn nodos_de(tx: &mut PgConnection, filas: &[Fila]) -> sqlx::Result<Vec<Nod
 }
 
 /// Lo que se escribió, como lo espera `interpretar_consulta`. Sin nada que buscar queda vacío.
-fn interpretar(consulta: &str) -> Result<String, ErrorBusqueda> {
+pub(crate) fn interpretar(consulta: &str) -> Result<String, ErrorBusqueda> {
     if consulta.trim().chars().count() > CONSULTA_MAXIMA {
         return Err(ErrorBusqueda::ConsultaLarga);
     }

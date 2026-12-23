@@ -72,18 +72,32 @@ impl Bases {
         &self,
         sesion: &Sesion,
     ) -> Result<Transaction<'static, Postgres>, ErrorSesion> {
-        let mut tx = self.escribir_como(sesion.sujeto).await?;
-        let (vigente, puede_subir): (bool, bool) =
-            sqlx::query_as("SELECT token_vigente($1, $2), token_puede_subir($1, $2)")
-                .bind(sesion.token)
-                .bind(sesion.sujeto)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !vigente {
-            return Err(ErrorSesion::Invalido);
-        }
+        let mut tx = self.apuntar_sesion(sesion).await?;
+        let puede_subir: bool = sqlx::query_scalar("SELECT token_puede_subir($1, $2)")
+            .bind(sesion.token)
+            .bind(sesion.sujeto)
+            .fetch_one(&mut *tx)
+            .await?;
         if !puede_subir {
             return Err(ErrorSesion::SinPermiso);
+        }
+        Ok(tx)
+    }
+
+    /// Para agregar al contexto de una persona. Basta el token vigente: solo la usa
+    /// `apuntes.rs`, y lo demás pasa por `escribir_sesion`.
+    pub(crate) async fn apuntar_sesion(
+        &self,
+        sesion: &Sesion,
+    ) -> Result<Transaction<'static, Postgres>, ErrorSesion> {
+        let mut tx = self.escribir_como(sesion.sujeto).await?;
+        let vigente: bool = sqlx::query_scalar("SELECT token_vigente($1, $2)")
+            .bind(sesion.token)
+            .bind(sesion.sujeto)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !vigente {
+            return Err(ErrorSesion::Invalido);
         }
         Ok(tx)
     }

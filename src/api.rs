@@ -7,16 +7,19 @@ use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::middleware::from_fn_with_state;
+use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::apuntes::{self, Activos, Agregado, Apunte, NuevoApunte};
 use crate::auditoria::{Notas, con_registro};
 use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
@@ -31,6 +34,8 @@ use crate::turnos::Turno;
 
 /// De sobra para la lista más larga de áreas.
 const JSON_MAXIMO: usize = 16 * 1024;
+/// El resumen de sesión más largo cabe aunque JSON escriba cada carácter con doce.
+const APUNTE_MAXIMO: usize = 32 * 1024;
 
 pub fn rutas(contexto: Contexto) -> Router {
     let servicio = mcp::servicio(&contexto);
@@ -59,6 +64,23 @@ pub fn rutas(contexto: Contexto) -> Router {
         )
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
+        .route("/api/contexto", get(contexto_activo))
+        .route("/api/contexto.md", get(contexto_md))
+        .route("/api/contexto/buscar", get(buscar_apuntes))
+        .route("/api/contexto/historial", get(historial))
+        .route(
+            "/api/contexto/apuntes",
+            post(agregar_apunte).layer(DefaultBodyLimit::max(APUNTE_MAXIMO)),
+        )
+        .route(
+            "/api/contexto/apuntes/{id}/corregir",
+            post(corregir_apunte).layer(DefaultBodyLimit::max(APUNTE_MAXIMO)),
+        )
+        .route("/api/contexto/apuntes/{id}/retirar", post(retirar_apunte))
+        .route(
+            "/api/contexto/apuntes/{id}/restaurar",
+            post(restaurar_apunte),
+        )
         .fallback(async || ErrorApi::NoEncontrado)
         .route("/mcp", mcp.layer(DefaultBodyLimit::max(JSON_MAXIMO)))
         .layer(registro)
@@ -160,19 +182,30 @@ async fn areas(
     sesion: &EnTurno,
     peticion: Request,
 ) -> Result<Vec<Uuid>, ErrorApi> {
-    match a_tiempo(contexto.espera_cuerpo, Json::from_request(peticion, &())).await? {
-        Ok(Json(Areas { areas })) => {
-            let elegidas: Vec<String> = areas.iter().map(Uuid::to_string).collect();
-            sesion.notas().dato("areas", elegidas);
-            Ok(areas)
-        }
-        Err(JsonRejection::MissingJsonContentType(_)) => Err(ErrorApi::SinTipoJson),
-        // Lo único que cabe en este cuerpo es la lista de áreas.
-        Err(rechazo) if rechazo.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            Err(ErrorAccion::DemasiadasAreas.into())
-        }
-        Err(_) => Err(ErrorApi::MalEscrita),
-    }
+    let Areas { areas } = cuerpo(contexto, peticion)
+        .await
+        .map_err(|error| match error {
+            // Lo único que cabe en este cuerpo es la lista de áreas.
+            ErrorApi::MensajeLargo => ErrorAccion::DemasiadasAreas.into(),
+            otro => otro,
+        })?;
+    let elegidas: Vec<String> = areas.iter().map(Uuid::to_string).collect();
+    sesion.notas().dato("areas", elegidas);
+    Ok(areas)
+}
+
+async fn cuerpo<T: DeserializeOwned>(
+    contexto: &Contexto,
+    peticion: Request,
+) -> Result<T, ErrorApi> {
+    let leido = a_tiempo(contexto.espera_cuerpo, Json::from_request(peticion, &())).await?;
+    leido
+        .map(|Json(datos)| datos)
+        .map_err(|rechazo| match rechazo {
+            JsonRejection::MissingJsonContentType(_) => ErrorApi::SinTipoJson,
+            otro if otro.status() == StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::MensajeLargo,
+            _ => ErrorApi::MalEscrita,
+        })
 }
 
 async fn confirmar(
@@ -281,6 +314,108 @@ async fn vecinos(
             .ok_or(ErrorApi::NoEncontrado)
     };
     sesion.leer(contexto, lectura).await
+}
+
+async fn contexto_activo(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+) -> Result<Json<Activos>, ErrorApi> {
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        Ok(apuntes::activos(&contexto, &sesion).await?)
+    };
+    sesion.leer(contexto, lectura).await
+}
+
+async fn contexto_md(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+) -> Result<impl IntoResponse, ErrorApi> {
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        Ok(apuntes::contexto_md(&contexto, &sesion).await?)
+    };
+    let Json(md) = sesion.leer(contexto, lectura).await?;
+    let cabeceras = [
+        (CONTENT_TYPE, "text/markdown; charset=utf-8"),
+        (CONTENT_DISPOSITION, "attachment; filename=\"contexto.md\""),
+    ];
+    Ok((cabeceras, md))
+}
+
+async fn buscar_apuntes(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    pregunta: Result<Query<Pregunta>, QueryRejection>,
+) -> Result<Json<Vec<Apunte>>, ErrorApi> {
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        let Query(Pregunta { q }) = pregunta.map_err(|_| ErrorApi::MalEscrita)?;
+        Ok(apuntes::buscar_apuntes(&contexto, &sesion, &q).await?)
+    };
+    sesion.leer(contexto, lectura).await
+}
+
+async fn historial(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+) -> Result<Json<Vec<Apunte>>, ErrorApi> {
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        Ok(apuntes::historial(&contexto, &sesion).await?)
+    };
+    sesion.leer(contexto, lectura).await
+}
+
+async fn agregar_apunte(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    peticion: Request,
+) -> Result<(StatusCode, Json<Agregado>), ErrorApi> {
+    let nuevo: NuevoApunte = cuerpo(&contexto, peticion).await?;
+    let agregado = a_paso(contexto.paso, apuntes::agregar(&contexto, &sesion, nuevo)).await?;
+    sesion.notas().dato("apunte", agregado.apunte.to_string());
+    let codigo = if agregado.repetido {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((codigo, Json(agregado)))
+}
+
+#[derive(Deserialize)]
+struct Correccion {
+    texto: String,
+}
+
+async fn corregir_apunte(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+    peticion: Request,
+) -> Result<(StatusCode, Json<Value>), ErrorApi> {
+    let id = identificador(id)?;
+    let Correccion { texto } = cuerpo(&contexto, peticion).await?;
+    let correccion = apuntes::corregir(&contexto, &sesion, id, &texto);
+    let nuevo = a_paso(contexto.paso, correccion).await?;
+    sesion.notas().dato("apunte", nuevo.to_string());
+    Ok((StatusCode::CREATED, Json(json!({ "apunte": nuevo }))))
+}
+
+async fn retirar_apunte(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    let id = identificador(id)?;
+    a_paso(contexto.paso, apuntes::retirar(&contexto, &sesion, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restaurar_apunte(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    let id = identificador(id)?;
+    a_paso(contexto.paso, apuntes::restaurar(&contexto, &sesion, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Una ruta que recibe esto exige un token vigente y ocupa uno de los turnos de su sujeto hasta

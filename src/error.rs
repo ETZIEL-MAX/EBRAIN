@@ -5,6 +5,7 @@ use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::apuntes::ErrorApunte;
 use crate::busqueda::ErrorBusqueda;
 use crate::documentos::{ErrorAccion, ErrorSubida};
 use crate::grafo::ErrorGrafo;
@@ -20,6 +21,10 @@ pub enum ErrorApi {
     SinPermiso,
     /// Es visible y hay permiso, pero el estado del documento no lo admite.
     EstadoIncorrecto,
+    /// Lo mismo fuera de los documentos. Lleva la explicación.
+    Choca(&'static str),
+    /// La persona llegó a su tope de apuntes por día.
+    MuchosApuntes,
     /// La petición no se entiende.
     MalEscrita,
     /// Se entiende, pero lo que trae no sirve. Lleva la explicación.
@@ -124,6 +129,28 @@ impl From<ErrorBusqueda> for ErrorApi {
     }
 }
 
+impl From<ErrorApunte> for ErrorApi {
+    fn from(error: ErrorApunte) -> Self {
+        match error {
+            ErrorApunte::Sesion(error) => error.into(),
+            ErrorApunte::Lectura(error) => error.into(),
+            ErrorApunte::SinPersona => {
+                Self::Choca("Esta IA no está conectada a nombre de una persona.")
+            }
+            ErrorApunte::NoEncontrado => Self::NoEncontrado,
+            ErrorApunte::SinPermiso => Self::SinPermiso,
+            ErrorApunte::NoValido(mensaje) => Self::NoValido(mensaje),
+            ErrorApunte::Retirado => {
+                Self::Choca("Ese apunte ya no está activo: restáuralo antes de corregirlo.")
+            }
+            ErrorApunte::TopeActivos => Self::Choca(
+                "El contexto ya tiene 2,000 apuntes activos. Retira los que ya no sirvan.",
+            ),
+            ErrorApunte::TopeDiario => Self::MuchosApuntes,
+        }
+    }
+}
+
 impl From<ErrorGrafo> for ErrorApi {
     fn from(error: ErrorGrafo) -> Self {
         match error {
@@ -152,6 +179,11 @@ impl ErrorApi {
             Self::EstadoIncorrecto => (
                 StatusCode::CONFLICT,
                 "El documento no está en un estado que permita hacer eso.",
+            ),
+            Self::Choca(mensaje) => (StatusCode::CONFLICT, *mensaje),
+            Self::MuchosApuntes => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Ya se agregaron 200 apuntes en las últimas 24 horas. Intenta más tarde.",
             ),
             Self::MalEscrita => (StatusCode::BAD_REQUEST, "La petición está mal escrita."),
             Self::NoValido(mensaje) => (StatusCode::UNPROCESSABLE_ENTITY, *mensaje),
