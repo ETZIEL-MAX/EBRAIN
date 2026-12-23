@@ -41,6 +41,13 @@ CREATE TABLE apunte_areas (
 );
 CREATE INDEX ON apunte_areas (area_id);
 
+-- El de quien no tiene renglón está abierto.
+CREATE TABLE contextos (
+    persona    uuid PRIMARY KEY REFERENCES sujetos,
+    cerrado_en timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE contextos ENABLE ROW LEVEL SECURITY;
+
 -- Lo que recibió cada IA con cada token: documentos, fragmentos y apuntes. MCP no tiene sesiones,
 -- así que hacen sus veces las últimas 12 horas.
 CREATE TABLE entregas (
@@ -64,9 +71,13 @@ CREATE FUNCTION mi_persona() RETURNS uuid
         FROM sujetos WHERE id = sujeto_actual()
     $$;
 
-CREATE FUNCTION nombre_de_mi_persona() RETURNS text
+-- Vacío si no hay persona.
+CREATE FUNCTION mi_contexto() RETURNS TABLE (persona text, cerrado boolean)
     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
-    AS $$ SELECT nombre FROM sujetos WHERE id = mi_persona() $$;
+    AS $$
+        SELECT nombre, EXISTS (SELECT FROM contextos c WHERE c.persona = s.id)
+        FROM sujetos s WHERE id = mi_persona()
+    $$;
 
 -- De esos documentos, los que no existen o no puede ver.
 CREATE FUNCTION fuera_de_mi_vista(docs uuid[]) RETURNS SETOF uuid
@@ -85,7 +96,7 @@ CREATE FUNCTION fuera_de_mi_vista(docs uuid[]) RETURNS SETOF uuid
     $$;
 
 -- Los de su contexto que puede recibir ahora: ve todas las fuentes y tiene todas las áreas. Los
--- retirados, solo la persona.
+-- retirados, solo la persona. Cerrado, ninguno.
 CREATE FUNCTION apuntes_visibles() RETURNS SETOF uuid
     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
@@ -97,6 +108,7 @@ CREATE FUNCTION apuntes_visibles() RETURNS SETOF uuid
             SELECT a.id
             FROM yo JOIN apuntes a ON a.persona = yo.persona
             WHERE (a.retirado_en IS NULL OR yo.es_persona) AND NOT (yo.externo AND a.solo_ia_local)
+              AND NOT EXISTS (SELECT FROM contextos c WHERE c.persona = yo.persona)
         ),
         ajenos AS MATERIALIZED (
             SELECT fuera_de_mi_vista(ARRAY(
@@ -125,6 +137,30 @@ CREATE FUNCTION autores_de_mi_contexto() RETURNS TABLE (id uuid, nombre text)
         WHERE s.id IN (SELECT a.autor FROM apuntes a WHERE a.persona = mi_persona())
     $$;
 
+-- Lo que lee el dueño, aunque esté cerrado. Para los demás no existe nadie: tampoco para su IA, que
+-- es otro sujeto.
+CREATE FUNCTION contexto_de(quien uuid) RETURNS TABLE (persona text, cerrado_en timestamptz)
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+        SELECT s.nombre, c.cerrado_en
+        FROM sujetos s LEFT JOIN contextos c ON c.persona = s.id
+        WHERE s.id = quien AND s.tipo = 'persona' AND soy_dueno()
+    $$;
+
+CREATE FUNCTION apuntes_de(quien uuid)
+    RETURNS TABLE (
+        id uuid, seccion text, texto text, autor text, creado timestamptz, fuentes uuid[],
+        solo_ia_local boolean, corrige uuid, retirado_en timestamptz
+    )
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+        SELECT a.id, a.seccion, a.texto, s.nombre, a.creado,
+               ARRAY(SELECT documento_id FROM apunte_fuentes f WHERE f.apunte_id = a.id ORDER BY 1),
+               a.solo_ia_local, a.corrige, a.retirado_en
+        FROM apuntes a JOIN sujetos s ON s.id = a.autor
+        WHERE a.persona = quien AND soy_dueno()
+    $$;
+
 GRANT SELECT ON apuntes, apunte_fuentes TO cerebro_lector;
 ALTER TABLE apuntes ENABLE ROW LEVEL SECURITY;
 CREATE POLICY leer ON apuntes FOR SELECT TO cerebro_lector
@@ -134,7 +170,8 @@ CREATE POLICY leer ON apunte_fuentes FOR SELECT TO cerebro_lector
     USING (apunte_id IN (SELECT apuntes_visibles()));
 ALTER TABLE apunte_areas ENABLE ROW LEVEL SECURITY;
 
-GRANT EXECUTE ON FUNCTION apuntes_visibles(), autores_de_mi_contexto(), nombre_de_mi_persona()
+GRANT EXECUTE ON FUNCTION
+    apuntes_visibles(), autores_de_mi_contexto(), mi_contexto(), contexto_de(uuid), apuntes_de(uuid)
     TO cerebro_lector;
 
 -- Herencia
@@ -206,6 +243,10 @@ CREATE FUNCTION turno_del_contexto(quien uuid) RETURNS void
     LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ SELECT pg_advisory_xact_lock(x'CE4EB4'::integer, hashtext(quien::text)) $$;
 
+CREATE FUNCTION contexto_cerrado(quien uuid) RETURNS boolean
+    LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$ SELECT EXISTS (SELECT FROM contextos WHERE persona = quien) $$;
+
 CREATE FUNCTION contexto_lleno(quien uuid) RETURNS boolean
     LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ SELECT count(*) >= 2000 FROM apuntes WHERE persona = quien AND retirado_en IS NULL $$;
@@ -232,6 +273,10 @@ CREATE FUNCTION agregar_apunte(
         -- Aunque diga la fuente: pudo mezclar lo que leyó en otra parte.
         solo_local := solo_local OR hereda.solo_local;
         PERFORM turno_del_contexto(quien);
+        IF contexto_cerrado(quien) THEN
+            resultado := 'cerrado';
+            RETURN;
+        END IF;
         SELECT a.id INTO apunte
         FROM apuntes a
         WHERE a.persona = quien AND a.retirado_en IS NULL AND a.seccion = en
@@ -269,6 +314,10 @@ CREATE FUNCTION apunte_para_cambiar(cual uuid, OUT resultado text, OUT a apuntes
     AS $$
     BEGIN
         PERFORM turno_del_contexto(mi_persona());
+        IF contexto_cerrado(mi_persona()) THEN
+            resultado := 'cerrado';
+            RETURN;
+        END IF;
         SELECT * INTO a FROM apuntes WHERE id = cual AND id IN (SELECT apuntes_visibles());
         resultado := CASE
             WHEN NOT FOUND THEN 'no_encontrado'
@@ -345,7 +394,25 @@ CREATE FUNCTION restaurar_apunte(cual uuid) RETURNS text
     END
     $$;
 
+-- Solo el dueño. No borra nada: al reabrirlo queda como estaba.
+CREATE FUNCTION cerrar_contexto(quien uuid, cerrar boolean) RETURNS text
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$
+    BEGIN
+        IF NOT EXISTS (SELECT FROM contexto_de(quien)) THEN
+            RETURN 'no_encontrado';
+        END IF;
+        PERFORM turno_del_contexto(quien);
+        IF cerrar THEN
+            INSERT INTO contextos (persona) VALUES (quien) ON CONFLICT DO NOTHING;
+        ELSE
+            DELETE FROM contextos WHERE persona = quien;
+        END IF;
+        RETURN 'hecho';
+    END
+    $$;
+
 GRANT EXECUTE ON FUNCTION
-    agregar_apunte(uuid, text, text, uuid[], boolean, uuid), corregir_apunte(uuid, uuid, text),
+    cerrar_contexto(uuid, boolean), agregar_apunte(uuid, text, text, uuid[], boolean, uuid), corregir_apunte(uuid, uuid, text),
     retirar_apunte(uuid), restaurar_apunte(uuid)
     TO cerebro_app;

@@ -57,8 +57,44 @@ docker compose run --rm admin token crear <sujeto> --dias 90 --puede-subir
   área y en otra tampoco se le muestra.
 - **El token se muestra una sola vez.** Sin `--puede-subir` solo sirve para leer.
 - **Alguien se va:** `sujeto baja <sujeto>` revoca sus tokens y los de las IA a su nombre, y le
-  quita sus áreas. Lo que subió se conserva.
+  quita sus áreas. Lo que subió se conserva. Su contexto se cierra aparte.
 - `area lista`, `sujeto lista` y `token lista` muestran lo que hay.
+
+## El contexto de cada persona
+
+Cada persona tiene un contexto: quién es, sus preferencias, decisiones, pendientes y un resumen de
+cada sesión. Lo llenan y lo leen las IA conectadas **a su nombre**, así que no se pierde al cambiar de
+sesión, de programa o de proveedor. Cómo ponerlas a su nombre está en
+[Conectar una IA](#conectar-una-ia).
+
+- **Una IA solo agrega.** Corregir, retirar y restaurar lo hace la persona, con su token, y las
+  versiones anteriores se conservan.
+- **No salta permisos.** Un apunte que salió de un documento deja de entregarse a quien ya no puede
+  ver ese documento, y nada de un área «solo IA local» llega a una IA de internet.
+- **Quien es dueño puede leerlo**, y cada lectura queda registrada. **Avísalo a tu equipo antes de
+  empezar.** El archivo también lo dice arriba. Nadie más lo lee.
+
+Guarda antes tu token en la variable, como en [Subir una nota](#subir-una-nota). En PowerShell escribe
+`curl.exe` en lugar de `curl`.
+
+```
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/contexto.md -o contexto.md
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/contexto/historial
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/contexto/apuntes/<apunte>/retirar
+```
+
+La primera descarga el tuyo; la segunda da los apuntes con su identificador. También se puede
+`/restaurar`, y `/corregir` mandando `{"texto": "…"}`.
+
+Con el token del dueño:
+
+| Qué | Cómo |
+|---|---|
+| Leer el de alguien | `GET /api/personas/<sujeto>/contexto` |
+| Cerrarlo cuando deja la empresa | `POST /api/personas/<sujeto>/contexto/cerrar` |
+| Volver a abrirlo | `POST /api/personas/<sujeto>/contexto/reabrir` |
+
+Cerrado, ni la persona ni sus IA lo leen ni le agregan. No se borra nada.
 
 ## Subir una nota
 

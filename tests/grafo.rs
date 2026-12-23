@@ -1727,6 +1727,21 @@ async fn grafo_libre(b: &BasePrueba) -> bool {
         .unwrap()
 }
 
+/// Hasta que una subida tiene el turno y lo conserva mientras completa su tiempo. Con la
+/// computadora ocupada puede tardar en llegar a tomarlo.
+async fn con_el_turno_tomado(b: &BasePrueba) {
+    let alguien_lo_toma = async {
+        while grafo_libre(b).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), alguien_lo_toma)
+        .await
+        .expect("nadie tomó el turno");
+    tokio::time::sleep(UN_NODO / 4).await;
+    assert!(!grafo_libre(b).await, "no esperó con el turno");
+}
+
 /// Crear nodos tarda más que usar los que otra área ya tenía. Cuándo aparece la nota, y cuándo
 /// puede guardar la siguiente, dirían cuántos había.
 #[tokio::test]
@@ -1836,15 +1851,14 @@ async fn si_se_interrumpe_antes_de_su_tiempo_no_queda_nada() {
     // La tarea se corta, como cuando el programa falla o se apaga.
     let (contexto, sujeto) = (c.clone(), e.ana_ventas);
     let tarea = tokio::spawn(async move { subir(&contexto, sujeto, None, "[[dato:x]]").await });
-    tokio::time::sleep(UN_NODO / 2).await;
-    assert!(!grafo_libre(&b).await, "no esperó con el turno");
+    con_el_turno_tomado(&b).await;
     tarea.abort();
     assert!(tarea.await.unwrap_err().is_cancelled());
     quedo_libre().await;
 
     // La base corta la conexión.
     let corta = async {
-        tokio::time::sleep(UN_NODO / 2).await;
+        con_el_turno_tomado(&b).await;
         sqlx::query(
             "SELECT pg_terminate_backend(pid) FROM pg_locks
              WHERE locktype = 'advisory' AND granted AND objid = 3019898883
@@ -1872,16 +1886,18 @@ async fn dos_subidas_en_espera_dejan_trabajar() {
     let [ana, dueno] = [sesion(e.ana_ventas), sesion(e.dueno)];
     let (pendiente, _) = por_revisar(&b, e.ana_ventas).await;
 
+    let sube = async |quien, texto| {
+        subir(&c, quien, None, texto).await;
+        Instant::now()
+    };
     let suben = async {
         tokio::join!(
-            subir(&c, e.luis_ventas, None, "[[dato:x]]"),
-            subir(&c, e.beto_compras, None, "[[dato:y]]")
+            sube(e.luis_ventas, "[[dato:x]]"),
+            sube(e.beto_compras, "[[dato:y]]")
         )
     };
     let trabajan = async {
-        tokio::time::sleep(UN_NODO / 2).await;
-        assert!(!grafo_libre(&b).await, "no esperaron");
-        let inicio = Instant::now();
+        con_el_turno_tomado(&b).await;
         let (ventas, compras) = ([e.ventas], [e.compras]);
         // De tres en tres, tantas como conexiones quedan.
         let (a, b, d) = tokio::join!(
@@ -1891,11 +1907,11 @@ async fn dos_subidas_en_espera_dejan_trabajar() {
         );
         a.and(b).and(d).unwrap();
         restaurar(&c, &dueno, e.sueldos.id).await.unwrap();
-        inicio.elapsed()
+        Instant::now()
     };
-    let (_, tardaron) = tokio::join!(suben, trabajan);
-    // Si esperaran a que terminara la primera, tardarían más.
-    assert!(tardaron < UN_NODO / 2, "{tardaron:?}");
+    let ((una, otra), acabaron) = tokio::join!(suben, trabajan);
+    let primera = una.min(otra);
+    assert!(acabaron < primera, "{:?} después", acabaron - primera);
 }
 
 // Reparto

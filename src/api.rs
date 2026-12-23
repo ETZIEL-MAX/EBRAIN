@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::apuntes::{self, Activos, Agregado, Apunte, NuevoApunte};
+use crate::apuntes::{self, Activos, Agregado, Apunte, DeOtro, NuevoApunte};
 use crate::auditoria::{Entrega, Notas, con_registro};
 use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
@@ -64,6 +64,12 @@ pub fn rutas(contexto: Contexto) -> Router {
         )
         .route("/api/documentos/{id}/papelera", post(a_papelera))
         .route("/api/documentos/{id}/restaurar", post(restaurar))
+        .route("/api/personas/{id}/contexto", get(contexto_de))
+        .route("/api/personas/{id}/contexto/cerrar", post(cerrar_contexto))
+        .route(
+            "/api/personas/{id}/contexto/reabrir",
+            post(reabrir_contexto),
+        )
         .route("/api/contexto", get(contexto_activo))
         .route("/api/contexto.md", get(contexto_md))
         .route("/api/contexto/buscar", get(buscar_apuntes))
@@ -415,6 +421,45 @@ async fn restaurar_apunte(
 ) -> Result<StatusCode, ErrorApi> {
     let id = identificador(id)?;
     a_paso(contexto.paso, apuntes::restaurar(&contexto, &sesion, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn contexto_de(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<Json<DeOtro>, ErrorApi> {
+    let lectura = |contexto: Contexto, sesion: Sesion| async move {
+        Ok(apuntes::contexto_de(&contexto, &sesion, identificador(id)?).await?)
+    };
+    sesion.leer(contexto, lectura).await
+}
+
+async fn cerrar_contexto(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    cerrar(&contexto, &sesion, id, true).await
+}
+
+async fn reabrir_contexto(
+    State(contexto): State<Contexto>,
+    sesion: EnTurno,
+    id: Identificador,
+) -> Result<StatusCode, ErrorApi> {
+    cerrar(&contexto, &sesion, id, false).await
+}
+
+async fn cerrar(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    id: Identificador,
+    cerrar: bool,
+) -> Result<StatusCode, ErrorApi> {
+    let id = identificador(id)?;
+    let cambio = apuntes::cerrar(contexto, sesion, id, cerrar);
+    a_paso(contexto.paso, cambio).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

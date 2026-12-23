@@ -8,12 +8,14 @@ use std::collections::BTreeMap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cerebro::administracion::Administracion;
-use comun::{BasePrueba, Cliente, Empresa, base_de_prueba, empresa, leer};
+use comun::{BasePrueba, Cliente, Empresa, base_de_prueba, empresa, ia_de, leer};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 const SECRETO: &str = "SECRETO-NOMINA";
+/// Los apuntes que lo llevan.
+const APUNTES: [Uuid; 2] = [Uuid::from_u128(1), Uuid::from_u128(2)];
 
 /// Pone el secreto en todo lo que tiene texto del documento de nóminas.
 async fn sembrar_secreto(b: &BasePrueba, e: &Empresa) {
@@ -52,6 +54,26 @@ async fn sembrar_secreto(b: &BasePrueba, e: &Empresa) {
     .execute(&mut *tx)
     .await
     .unwrap();
+    // En el contexto de Ana, de cuando veía nóminas, y en el del dueño, sin fuente.
+    for (id, persona, fuentes) in [
+        (APUNTES[0], e.ana_ventas, &[e.sueldos.id][..]),
+        (APUNTES[1], e.dueno, &[]),
+    ] {
+        sqlx::query(
+            "WITH nuevo AS (
+                 INSERT INTO apuntes (id, original, persona, seccion, texto, autor)
+                 VALUES ($1, $1, $2, 'decisiones', $3, $2)
+             )
+             INSERT INTO apunte_fuentes SELECT $1, unnest($4)",
+        )
+        .bind(id)
+        .bind(persona)
+        .bind(SECRETO)
+        .bind(fuentes)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
     tx.commit().await.unwrap();
 }
 
@@ -136,6 +158,16 @@ async fn pedir_todo(c: &Cliente, ids: Ids, area: Uuid) -> Respuestas {
         let (codigo, cuerpo) = usar(c, herramienta, argumentos).await;
         respuestas.push((format!("mcp {herramienta}"), codigo, cuerpo));
     }
+    // Como fuente de un apunte. El texto cambia para que ninguno salga repetido.
+    let apunte = json!({
+        "seccion": "sesion",
+        "texto": format!("Sobre {documento}"),
+        "fuentes": [documento],
+    });
+    let (codigo, cuerpo) = mandar(c, "/api/contexto/apuntes", apunte.clone()).await;
+    respuestas.push(("anotar".to_owned(), codigo, cuerpo));
+    let (codigo, cuerpo) = usar(c, "agregar_al_contexto", apunte).await;
+    respuestas.push(("mcp agregar_al_contexto".to_owned(), codigo, cuerpo));
     for accion in ["restaurar", "papelera", "confirmar", "areas"] {
         let ruta = format!("/api/documentos/{documento}/{accion}");
         let (codigo, cuerpo) = mandar(c, &ruta, json!({ "areas": [area] })).await;
@@ -162,6 +194,42 @@ async fn buscar_todo(c: &Cliente) -> Respuestas {
         respuestas.push((format!("buscar {consulta}"), codigo, cuerpo));
         let (codigo, cuerpo) = usar(c, "buscar", json!({ "consulta": consulta })).await;
         respuestas.push((format!("mcp buscar {consulta}"), codigo, cuerpo));
+        let (codigo, cuerpo) = c.get(&format!("/api/contexto/buscar?q={q}")).await;
+        respuestas.push((format!("contexto buscar {consulta}"), codigo, cuerpo));
+        let (codigo, cuerpo) = usar(c, "leer_contexto", json!({ "buscar": consulta })).await;
+        respuestas.push((format!("mcp contexto {consulta}"), codigo, cuerpo));
+    }
+    for ruta in [
+        "/api/contexto",
+        "/api/contexto.md",
+        "/api/contexto/historial",
+    ] {
+        let (codigo, cuerpo) = c.get(ruta).await;
+        respuestas.push((ruta.to_owned(), codigo, cuerpo));
+    }
+    let (codigo, cuerpo) = usar(c, "leer_contexto", json!({})).await;
+    respuestas.push(("mcp leer_contexto".to_owned(), codigo, cuerpo));
+    respuestas
+}
+
+/// Los contextos de los demás y sus apuntes, por su identificador.
+async fn pedir_contextos(c: &Cliente, personas: &[Uuid], apuntes: &[Uuid]) -> Respuestas {
+    let mut respuestas = Vec::new();
+    for persona in personas {
+        let ruta = format!("/api/personas/{persona}/contexto");
+        let (codigo, cuerpo) = c.get(&ruta).await;
+        respuestas.push(("contexto de".to_owned(), codigo, cuerpo));
+        for accion in ["cerrar", "reabrir"] {
+            let (codigo, cuerpo) = mandar(c, &format!("{ruta}/{accion}"), Value::Null).await;
+            respuestas.push((format!("{accion} contexto de"), codigo, cuerpo));
+        }
+    }
+    for apunte in apuntes {
+        for accion in ["corregir", "retirar", "restaurar"] {
+            let ruta = format!("/api/contexto/apuntes/{apunte}/{accion}");
+            let (codigo, cuerpo) = mandar(c, &ruta, json!({ "texto": "mío" })).await;
+            respuestas.push((format!("{accion} apunte"), codigo, cuerpo));
+        }
     }
     respuestas
 }
@@ -187,6 +255,8 @@ async fn pedir_de_todos(c: &Cliente, e: &Empresa) -> Respuestas {
         ..Ids::inventados()
     };
     respuestas.extend(pedir_todo(c, comun, e.ventas).await);
+    let personas = [e.dueno, e.ana_ventas, e.beto_compras, e.luis_ventas];
+    respuestas.extend(pedir_contextos(c, &personas, &APUNTES).await);
     respuestas
 }
 
@@ -194,15 +264,17 @@ async fn pedir_de_todos(c: &Cliente, e: &Empresa) -> Respuestas {
 async fn secreto_no_aparece() {
     // El recorrido también manda documentos a la papelera. Con una base para cada quien, todos lo
     // hacen sobre un cerebro completo.
-    futures_util::future::join_all((0..4).map(|quien| async move {
+    futures_util::future::join_all((0..5).map(|quien| async move {
         let b = base_de_prueba().await;
         let e = empresa(&b).await;
         sembrar_secreto(&b, &e).await;
+        let de_ana = ia_de(&b, "de ana", false, e.ana_ventas, &[e.ventas]).await;
         let (sujeto, suyo) = [
             (e.ana_ventas, &e.cotizacion),
             (e.beto_compras, &e.factura),
             (e.luis_ventas, &e.cotizacion),
             (e.ia_ventas, &e.cotizacion),
+            (de_ana, &e.cotizacion),
         ][quien];
         let c = cliente(&b, sujeto).await;
         // Lo suyo sí lo ve: el recorrido no pasa por estar vacío.
@@ -215,6 +287,10 @@ async fn secreto_no_aparece() {
         }
         let respuestas = pedir_de_todos(&c, &e).await;
         assert_eq!(con_el_secreto(&respuestas), [""; 0], "{quien}");
+        // Ni al querer anotar lo mismo.
+        let igual = json!({ "seccion": "decisiones", "texto": SECRETO });
+        let (_, cuerpo) = mandar(&c, "/api/contexto/apuntes", igual).await;
+        assert!(!cuerpo.contains("\"repetido\":true"), "{quien}: {cuerpo}");
     }))
     .await;
 }
@@ -233,6 +309,11 @@ async fn el_recorrido_llega_al_secreto() {
         format!("/api/nodos/{}", e.sueldos.nodo),
         format!("/api/nodos/{}/vecinos", e.sueldos.nodo),
         format!("/api/nodos/{}/vecinos", e.nodo_comun),
+        format!("/api/personas/{}/contexto", e.ana_ventas),
+        "/api/contexto".to_owned(),
+        "/api/contexto.md".to_owned(),
+        "/api/contexto/historial".to_owned(),
+        "/api/contexto/buscar?q=secreto".to_owned(),
     ] {
         let (codigo, cuerpo) = del_dueno.get(&ruta).await;
         assert!(cuerpo.contains(SECRETO), "{ruta}: {cuerpo}");
@@ -264,13 +345,21 @@ async fn sin_reglas_el_secreto_si_aparece() {
 
     sqlx::raw_sql(
         "ALTER TABLE fragmentos DISABLE ROW LEVEL SECURITY;
-         ALTER TABLE documentos DISABLE ROW LEVEL SECURITY;",
+         ALTER TABLE documentos DISABLE ROW LEVEL SECURITY;
+         ALTER TABLE apuntes DISABLE ROW LEVEL SECURITY;",
     )
     .execute(&b.propietario)
     .await
     .unwrap();
     let ia = cliente(&b, e.ia_ventas).await;
-    for (c, entrada) in [(&ana, "fragmento"), (&ia, "mcp abrir_fragmento")] {
+    let de_ana = ia_de(&b, "de ana", true, e.ana_ventas, &[e.ventas]).await;
+    let de_ana = cliente(&b, de_ana).await;
+    for (c, entrada) in [
+        (&ana, "fragmento"),
+        (&ia, "mcp abrir_fragmento"),
+        (&ana, "/api/contexto"),
+        (&de_ana, "mcp leer_contexto"),
+    ] {
         let respuestas = pedir_de_todos(c, &e).await;
         let vistas = con_el_secreto(&respuestas);
         assert!(vistas.contains(&entrada), "{vistas:?}");
@@ -303,13 +392,14 @@ async fn ia_externa_no_ve_solo_ia_local() {
 async fn ajeno_igual_a_inexistente_en_todas_las_rutas() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
+    let de_ana = ia_de(&b, "de ana", true, e.ana_ventas, &[e.ventas]).await;
     for (sujeto, ajeno) in [
         (e.ana_ventas, &e.sueldos),
         (e.ana_ventas, &e.factura),
         (e.beto_compras, &e.cotizacion),
         (e.luis_ventas, &e.sueldos),
-        (e.ia_ventas, &e.plan),
-        (e.ia_ventas, &e.factura),
+        (de_ana, &e.plan),
+        (de_ana, &e.factura),
     ] {
         let c = cliente(&b, sujeto).await;
         let ajenas = pedir_todo(&c, Ids::de(ajeno), e.ventas).await;
@@ -319,11 +409,28 @@ async fn ajeno_igual_a_inexistente_en_todas_las_rutas() {
             let (esperado, aviso) = match nombre.starts_with("mcp") {
                 false => (404, "No se encontró."),
                 // Avisa sus errores dentro del mensaje.
-                true if sujeto == e.ia_ventas => (200, "No se encontró."),
+                true if sujeto == de_ana => (200, "No se encontró."),
                 true => (403, "No tienes permiso"),
             };
             assert_eq!(codigo.as_u16(), esperado, "{nombre}: {cuerpo}");
             assert!(cuerpo.contains(aviso), "{nombre}: {cuerpo}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn contextos_y_apuntes_ajenos_son_como_inexistentes() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    sembrar_secreto(&b, &e).await;
+    let de_ana = ia_de(&b, "de ana", false, e.ana_ventas, &[e.ventas]).await;
+    let inventados = [Uuid::new_v4(), Uuid::new_v4()];
+    for sujeto in [e.ana_ventas, e.beto_compras, e.luis_ventas, de_ana] {
+        let c = cliente(&b, sujeto).await;
+        let ajenos = pedir_contextos(&c, &[e.dueno, e.ana_ventas], &APUNTES).await;
+        assert_eq!(ajenos, pedir_contextos(&c, &inventados, &inventados).await);
+        for (nombre, codigo, cuerpo) in &ajenos {
+            assert_eq!(*codigo, StatusCode::NOT_FOUND, "{nombre}: {cuerpo}");
         }
     }
 }

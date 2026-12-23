@@ -137,6 +137,7 @@ impl From<ErrorApunte> for ErrorApi {
             ErrorApunte::SinPersona => {
                 Self::Choca("Esta IA no está conectada a nombre de una persona.")
             }
+            ErrorApunte::Cerrado => Self::Choca("Este contexto está cerrado."),
             ErrorApunte::NoEncontrado => Self::NoEncontrado,
             ErrorApunte::SinPermiso => Self::SinPermiso,
             ErrorApunte::NoValido(mensaje) => Self::NoValido(mensaje),

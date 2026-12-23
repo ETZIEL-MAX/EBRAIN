@@ -4,6 +4,7 @@ mod comun;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use cerebro::administracion::Administracion;
 use cerebro::apuntes::{
     self, Agregado, Apunte, ErrorApunte, NuevoApunte, Seccion, agregar, buscar_apuntes,
     contexto_md, corregir, historial, restaurar, retirar,
@@ -728,4 +729,185 @@ async fn las_rutas_hacen_lo_mismo() {
         "{registro}"
     );
     assert!(!registro.contains("delicado"), "{registro}");
+}
+
+async fn pedir(c: &Cliente, metodo: &str, ruta: &str) -> (StatusCode, String) {
+    let peticion = Request::builder().method(metodo).uri(ruta);
+    leer(c.enviar(peticion, Body::empty()).await).await
+}
+
+fn ruta_de(persona: Uuid, accion: &str) -> String {
+    format!("/api/personas/{persona}/contexto{accion}")
+}
+
+async fn con_token(b: &BasePrueba, sujeto: Uuid, puede_subir: bool) -> Cliente {
+    let admin = Administracion::conectar(&b.config).await.unwrap();
+    Cliente {
+        contexto: b.contexto(),
+        token: admin
+            .crear_token(sujeto, 1, puede_subir)
+            .await
+            .unwrap()
+            .texto,
+    }
+}
+
+#[tokio::test]
+async fn el_dueno_lee_y_queda_registrado() {
+    let k = caso().await;
+    let activo = con_fuentes("Vigente", &[k.e.cotizacion.id]);
+    k.anotar(k.una, activo).await.unwrap();
+    let id = k.anotar(k.una, decision("Retirado")).await.unwrap().apunte;
+    let ana = sesion(k.e.ana_ventas);
+    retirar(&k.c, &ana, id).await.unwrap();
+    // Lee también lo que la persona ya no puede ver.
+    k.quitar_areas(k.e.ana_ventas).await;
+    let dueno = Cliente::nuevo(&k.b, k.e.dueno).await;
+
+    let (codigo, cuerpo) = dueno.get(&ruta_de(k.e.ana_ventas, "")).await;
+
+    assert_eq!(codigo, StatusCode::OK);
+    let leido: Value = serde_json::from_str(&cuerpo).unwrap();
+    assert_eq!(leido["persona"], "ana_ventas");
+    let apuntes = leido["apuntes"].as_array().unwrap();
+    let como_estan: Vec<(&str, bool)> = apuntes
+        .iter()
+        .map(|a| (a["texto"].as_str().unwrap(), a["retirado"].is_string()))
+        .collect();
+    assert_eq!(como_estan, [("Vigente", false), ("Retirado", true)]);
+    assert_eq!(apuntes[0]["fuentes"], json!([k.e.cotizacion.id]));
+    assert_eq!(apuntes[0]["autor"], "claude de ana");
+    let registro: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT sujeto_id, accion, detalle->>'id' FROM auditoria WHERE resultado = '200'",
+    )
+    .fetch_all(&k.b.propietario)
+    .await
+    .unwrap();
+    let esperado = (
+        k.e.dueno,
+        "GET /api/personas/{id}/contexto".to_owned(),
+        k.e.ana_ventas.to_string(),
+    );
+    assert_eq!(registro, [esperado]);
+}
+
+#[tokio::test]
+async fn sin_registro_el_dueno_no_lee() {
+    let k = caso().await;
+    k.anotar(k.una, decision("Privado")).await.unwrap();
+    let dueno = Cliente::nuevo(&k.b, k.e.dueno).await;
+    sqlx::query("REVOKE INSERT ON auditoria FROM cerebro_auditor")
+        .execute(&k.b.propietario)
+        .await
+        .unwrap();
+
+    let (codigo, cuerpo) = dueno.get(&ruta_de(k.e.ana_ventas, "")).await;
+
+    assert_eq!(codigo, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!cuerpo.contains("Privado"), "{cuerpo}");
+}
+
+/// Tampoco la IA del dueño, exista o no la persona. Una IA no es una persona.
+#[tokio::test]
+async fn para_los_demas_ajeno_es_inexistente() {
+    let k = caso().await;
+    k.anotar(k.una, decision("Privado")).await.unwrap();
+    let del_dueno = ia_de(&k.b, "del dueño", false, k.e.dueno, &[k.e.ventas]).await;
+    let (ana, luis) = (k.e.ana_ventas, k.e.luis_ventas);
+    for (quien, personas) in [
+        (ana, vec![ana, luis, Uuid::new_v4()]),
+        (luis, vec![ana]),
+        (k.una, vec![ana]),
+        (del_dueno, vec![ana, k.e.dueno]),
+        (k.e.dueno, vec![k.una, Uuid::new_v4()]),
+    ] {
+        for puede_subir in [true, false] {
+            let c = con_token(&k.b, quien, puede_subir).await;
+            for persona in &personas {
+                for (metodo, accion) in [("GET", ""), ("POST", "/cerrar"), ("POST", "/reabrir")] {
+                    let respuesta = pedir(&c, metodo, &ruta_de(*persona, accion)).await;
+                    let esperada = r#"{"error":"No se encontró."}"#.to_owned();
+                    assert_eq!(respuesta, (StatusCode::NOT_FOUND, esperada));
+                }
+            }
+        }
+    }
+    assert_eq!(k.textos(ana).await, ["Privado"]);
+    // La base tampoco los da si alguna consulta olvida preguntar de quién es.
+    for (quien, cuantos) in [(k.e.dueno, 1), (ana, 0), (del_dueno, 0)] {
+        let mut tx = k.b.bases.leer_como(quien).await.unwrap();
+        let ve: i64 = sqlx::query_scalar("SELECT count(*) FROM apuntes_de($1)")
+            .bind(ana)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(ve, cuantos);
+    }
+    // Leer sí; cerrar pide un token que permita cambios.
+    let solo_lee = con_token(&k.b, k.e.dueno, false).await;
+    let (codigo, _) = pedir(&solo_lee, "POST", &ruta_de(ana, "/cerrar")).await;
+    assert_eq!(codigo, StatusCode::FORBIDDEN);
+    assert_eq!(k.textos(ana).await, ["Privado"]);
+}
+
+#[tokio::test]
+async fn cerrado_no_se_lee_ni_se_agrega_y_reabrir_lo_devuelve() {
+    let k = caso().await;
+    let ana = sesion(k.e.ana_ventas);
+    let id = k
+        .anotar(k.una, decision("Sigue aquí"))
+        .await
+        .unwrap()
+        .apunte;
+    let dueno = con_token(&k.b, k.e.dueno, true).await;
+    let cerrar = ruta_de(k.e.ana_ventas, "/cerrar");
+    for _ in 0..2 {
+        let (codigo, _) = pedir(&dueno, "POST", &cerrar).await;
+        assert_eq!(codigo, StatusCode::NO_CONTENT);
+    }
+
+    for quien in [k.e.ana_ventas, k.una, k.otra] {
+        let s = sesion(quien);
+        for resultado in [
+            k.anotar(quien, decision("x")).await.map(drop),
+            corregir(&k.c, &s, id, "x").await.map(drop),
+            retirar(&k.c, &s, id).await,
+            restaurar(&k.c, &s, id).await,
+            contexto_md(&k.c, &s).await.map(drop),
+            apuntes::activos(&k.c, &s).await.map(drop),
+            historial(&k.c, &s).await.map(drop),
+            buscar_apuntes(&k.c, &s, "sigue").await.map(drop),
+        ] {
+            assert!(matches!(resultado, Err(ErrorApunte::Cerrado)));
+        }
+        // Tampoco si alguna consulta olvida preguntar.
+        let mut tx = k.b.bases.leer_como(quien).await.unwrap();
+        let ve: i64 = sqlx::query_scalar("SELECT count(*) FROM apuntes")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(ve, 0);
+    }
+    let de_ana = Cliente::nuevo(&k.b, k.e.ana_ventas).await;
+    let (codigo, cuerpo) = de_ana.get("/api/contexto.md").await;
+    assert_eq!(codigo, StatusCode::CONFLICT);
+    assert!(cuerpo.contains("Este contexto está cerrado"), "{cuerpo}");
+    // El de otra persona sigue igual.
+    k.anotar(k.e.luis_ventas, decision("De Luis"))
+        .await
+        .unwrap();
+    let (_, cuerpo) = dueno.get(&ruta_de(k.e.ana_ventas, "")).await;
+    let leido: Value = serde_json::from_str(&cuerpo).unwrap();
+    assert!(leido["cerrado"].is_string(), "{cuerpo}");
+    assert_eq!(leido["apuntes"][0]["texto"], "Sigue aquí");
+
+    for _ in 0..2 {
+        let reabrir = ruta_de(k.e.ana_ventas, "/reabrir");
+        let (codigo, _) = pedir(&dueno, "POST", &reabrir).await;
+        assert_eq!(codigo, StatusCode::NO_CONTENT);
+    }
+    for quien in [k.e.ana_ventas, k.una, k.otra] {
+        assert_eq!(k.textos(quien).await, ["Sigue aquí"]);
+    }
+    corregir(&k.c, &ana, id, "Y se corrige").await.unwrap();
 }

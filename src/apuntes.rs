@@ -26,6 +26,8 @@ const FUENTES_MAXIMAS: usize = 20;
 const TOKENS_DE_CONTEXTO: usize = 800;
 const HALLADOS_MAXIMOS: i32 = 20;
 const HISTORIAL_MAXIMO: i32 = 1_000;
+/// El tope que pone la base.
+const ACTIVOS_MAXIMOS: i32 = 2_000;
 /// De cada sección, los que se leen para armar `contexto.md`. Con su fecha y su autor, tantos ya
 /// no caben aunque sean de una letra.
 const POR_SECCION: i32 = 120;
@@ -92,6 +94,16 @@ pub struct Activos {
     pub apuntes: Vec<Apunte>,
 }
 
+/// Lo que recibe el dueño.
+#[derive(Debug, Serialize)]
+pub struct DeOtro {
+    pub persona: String,
+    /// El día en que se cerró, si está cerrado.
+    pub cerrado: Option<String>,
+    /// Primero los activos y después los retirados.
+    pub apuntes: Vec<Apunte>,
+}
+
 /// `contexto.md`.
 #[derive(Debug)]
 pub struct Archivo {
@@ -112,6 +124,12 @@ impl Entrega for Activos {
     }
 }
 
+impl Entrega for DeOtro {
+    fn entregados(&self) -> Vec<Uuid> {
+        self.apuntes.entregados()
+    }
+}
+
 impl Entrega for Archivo {
     fn entregados(&self) -> Vec<Uuid> {
         self.apuntes.clone()
@@ -125,6 +143,8 @@ pub enum ErrorApunte {
     Sesion(ErrorSesion),
     /// Una IA que no va a nombre de nadie.
     SinPersona,
+    /// El dueño lo cerró.
+    Cerrado,
     /// El apunte o una fuente no existe o no lo puede ver: no se dice cuál.
     NoEncontrado,
     SinPermiso,
@@ -162,6 +182,7 @@ fn segun(resultado: &str) -> Result<(), ErrorApunte> {
     Err(match resultado {
         "hecho" | "repetido" => return Ok(()),
         "sin_persona" => ErrorApunte::SinPersona,
+        "cerrado" => ErrorApunte::Cerrado,
         "no_encontrado" => ErrorApunte::NoEncontrado,
         "sin_permiso" => ErrorApunte::SinPermiso,
         "retirado" => ErrorApunte::Retirado,
@@ -275,10 +296,14 @@ async fn abrir(
 ) -> Result<(EnLectura, String), ErrorApunte> {
     let turno = turno(contexto, sesion, lectura).await?;
     let mut tx = contexto.bases.leer_sesion(turno, sesion).await?;
-    let persona: Option<String> = sqlx::query_scalar("SELECT nombre_de_mi_persona()")
-        .fetch_one(&mut *tx)
+    let mio: Option<(String, bool)> = sqlx::query_as("SELECT persona, cerrado FROM mi_contexto()")
+        .fetch_optional(&mut *tx)
         .await?;
-    Ok((tx, persona.ok_or(ErrorApunte::SinPersona)?))
+    match mio {
+        None => Err(ErrorApunte::SinPersona),
+        Some((_, true)) => Err(ErrorApunte::Cerrado),
+        Some((persona, false)) => Ok((tx, persona)),
+    }
 }
 
 /// `$1` es la zona horaria, y lo que sigue empieza después de `FROM apuntes a JOIN …`.
@@ -322,6 +347,64 @@ pub async fn historial(contexto: &Contexto, sesion: &Sesion) -> Result<Vec<Apunt
     .await?;
     tx.terminar().await?;
     Ok(apuntes)
+}
+
+/// El contexto de esa persona, para el dueño. Para los demás no existe.
+pub async fn contexto_de(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    persona: Uuid,
+) -> Result<DeOtro, ErrorApunte> {
+    let turno = turno(contexto, sesion, Lectura::Otra).await?;
+    let mut tx = contexto.bases.leer_sesion(turno, sesion).await?;
+    let suyo: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT persona, to_char(cerrado_en AT TIME ZONE $2, 'YYYY-MM-DD') FROM contexto_de($1)",
+    )
+    .bind(persona)
+    .bind(&contexto.zona_horaria)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (nombre, cerrado) = suyo.ok_or(ErrorApunte::NoEncontrado)?;
+    let apuntes = sqlx::query_as(
+        "SELECT id, seccion, texto, autor, to_char(creado AT TIME ZONE $2, 'YYYY-MM-DD') AS creado,
+                fuentes, solo_ia_local, corrige,
+                to_char(retirado_en AT TIME ZONE $2, 'YYYY-MM-DD') AS retirado
+         FROM apuntes_de($1) a
+         ORDER BY a.retirado_en IS NOT NULL, greatest(a.creado, a.retirado_en) DESC, a.id LIMIT $3",
+    )
+    .bind(persona)
+    .bind(&contexto.zona_horaria)
+    .bind(ACTIVOS_MAXIMOS + HISTORIAL_MAXIMO)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.terminar().await?;
+    Ok(DeOtro {
+        persona: nombre,
+        cerrado,
+        apuntes,
+    })
+}
+
+/// Cierra o reabre el contexto de esa persona. Solo el dueño, y con un token que permita cambios.
+pub async fn cerrar(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    persona: Uuid,
+    cerrar: bool,
+) -> Result<(), ErrorApunte> {
+    let mut tx = contexto.bases.apuntar_sesion(sesion).await?;
+    let resultado: String = sqlx::query_scalar("SELECT cerrar_contexto($1, $2)")
+        .bind(persona)
+        .bind(cerrar)
+        .fetch_one(&mut *tx)
+        .await?;
+    segun(&resultado)?;
+    // Después: a los demás no se les dice que esto existe.
+    if !sesion.puede_subir {
+        return Err(ErrorApunte::SinPermiso);
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Lo activo que coincide, de lo más a lo menos relevante. Se escribe igual que al buscar en los
