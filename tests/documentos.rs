@@ -3,6 +3,7 @@
 mod comun;
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,14 +11,17 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use cerebro::administracion::Administracion;
 use cerebro::api;
+use cerebro::busqueda::buscar;
 use cerebro::contexto::Contexto;
 use cerebro::documentos::{
-    ErrorAccion, ErrorSubida, Estado, Subida, TAMANO_MAXIMO, a_papelera, cambiar_areas, confirmar,
-    restaurar, subir_texto,
+    ErrorAccion, ErrorSubida, Estado, EstadoLectura, NOTA_MAXIMA, Subida, a_papelera,
+    cambiar_areas, confirmar, restaurar,
 };
 use cerebro::originales::Originales;
 use cerebro::sesion::{ErrorSesion, Sesion, TipoSujeto};
-use comun::{BasePrueba, Empresa, base_de_prueba, dar_area, dar_tokens, sesion};
+use comun::{
+    BasePrueba, Empresa, base_de_prueba, dar_area, dar_tokens, sesion, subir_archivo, subir_texto,
+};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -555,16 +559,14 @@ async fn el_texto_conserva_sus_acentos() {
 }
 
 #[tokio::test]
-async fn lo_que_no_es_texto_no_entra() {
+async fn un_pdf_ya_no_se_rechaza() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
     let ana = sesion(e.ana_ventas);
-    let antes = cuantos_documentos(&b).await;
 
     for bytes in [
         &b"a\0b"[..],
-        b"n\xf3mina\0",
         // UTF-16 con un carácter nulo, y UTF-32.
         b"\xff\xfea\0\0\0",
         b"\xff\xfe\0\0a\0\0\0",
@@ -578,19 +580,159 @@ async fn lo_que_no_es_texto_no_entra() {
         b"\x1f\x8b\x08 gzip",
         b"7z\xbc\xaf\x27\x1c",
         b"Rar!\x1a\x07",
+        b"{\\rtf1 hola}",
     ] {
-        falla!(
-            subir_texto(&c, &ana, "Nota", bytes, None).await,
-            ErrorSubida::NoEsTexto
-        );
-    }
+        let subida = subir_texto(&c, &ana, "Archivo", bytes, None).await.unwrap();
+        assert_eq!(subida.lectura, EstadoLectura::Pendiente, "{bytes:?}");
+        assert_eq!(subida.estado, Estado::Listo);
+        assert_eq!(en_la_cola(&b, subida.documento).await, (true, None));
+        // Mientras no se lea, solo tiene su ficha.
+        assert_eq!(fragmentos(&b, subida.documento).await.len(), 1);
 
-    assert_eq!(cuantos_documentos(&b).await, antes);
-    assert!(archivos_en(&b.carpeta.0).is_empty());
+        let otra_vez = subir_texto(&c, &ana, "Archivo", bytes, None).await.unwrap();
+        assert_eq!(otra_vez.documento, subida.documento);
+        assert!(otra_vez.repetido);
+        assert_eq!(otra_vez.lectura, EstadoLectura::Pendiente);
+    }
+    assert_eq!(archivos_en(&b.carpeta.0).len(), 14);
+}
+
+/// Si está en la cola para leerse, y con qué extensión.
+async fn en_la_cola(b: &BasePrueba, documento: Uuid) -> (bool, Option<String>) {
+    sqlx::query_as("SELECT lectura = 'pendiente', extension FROM versiones WHERE documento_id = $1")
+        .bind(documento)
+        .fetch_one(&b.propietario)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
-async fn vacio_o_demasiado_grande_no_entra() {
+async fn el_texto_con_formato_va_a_la_cola() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let ana = sesion(e.ana_ventas);
+
+    for (nombre, texto, extension) in [
+        (Some("ventas.csv"), "mes,total\nenero,5", Some("csv")),
+        (Some("Correo.EML"), "From: a@b.mx\n\nHola", Some("eml")),
+        (Some("pagina.html"), "<p>Hola", Some("html")),
+        (Some("sin extension"), "<!DOCTYPE html><p>Hola 2", None),
+        (None, "\u{feff}<?xml version=\"1.0\"?><a/>", None),
+        (None, "\n <HTML><p>Hola 3", None),
+    ] {
+        let subida = subir_archivo(&c, &ana, "Archivo", nombre, texto.as_bytes(), None).await;
+        let cola = en_la_cola(&b, subida.unwrap().documento).await;
+        assert_eq!(cola, (true, extension.map(str::to_owned)), "{texto}");
+    }
+    // Más grande que una nota.
+    let grande = vec![b'a'; NOTA_MAXIMA + 1];
+    let subida = subir_archivo(&c, &ana, "Registro", Some("a.log"), &grande, None).await;
+    assert_eq!(subida.unwrap().lectura, EstadoLectura::Pendiente);
+}
+
+#[tokio::test]
+async fn una_nota_sigue_igual() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    let ana = sesion(e.ana_ventas);
+
+    for (nombre, texto, ficha) in [
+        (None, "Uno", "Nota\nNota de texto, subida el "),
+        // Lo que dice de sí mismo no cambia que sea una nota.
+        (
+            Some("precios.md"),
+            "Dos",
+            "Nota\nArchivo precios.md, subido el ",
+        ),
+        (
+            Some(" \u{200e} "),
+            "Tres",
+            "Nota\nNota de texto, subida el ",
+        ),
+    ] {
+        let subida = subir_archivo(&c, &ana, "Nota", nombre, texto.as_bytes(), None)
+            .await
+            .unwrap();
+        assert_eq!(subida.lectura, EstadoLectura::Lista);
+        let guardado = fragmentos(&b, subida.documento).await;
+        assert!(guardado[0].starts_with(ficha), "{}", guardado[0]);
+        assert_eq!(guardado[1..], [texto]);
+    }
+}
+
+#[tokio::test]
+async fn se_encuentra_por_nombre_antes_de_leerse() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let c = b.contexto();
+    // Windows agrega caracteres invisibles al copiar una ruta.
+    let nombre = "\u{202a}C:\\Mis cosas\\Propuesta_Zafiro-2026.v2.pdf";
+
+    let subida = subir_archivo(
+        &c,
+        &sesion(e.ana_ventas),
+        "Doc",
+        Some(nombre),
+        b"%PDF-",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ficha = fragmentos(&b, subida.documento).await.remove(0);
+    assert!(
+        ficha.starts_with("Doc\nArchivo Propuesta_Zafiro-2026.v2.pdf, subido el "),
+        "{ficha}"
+    );
+    assert!(!ficha.contains("cosas"), "{ficha}");
+    assert_eq!(
+        en_la_cola(&b, subida.documento).await,
+        (true, Some("pdf".to_owned()))
+    );
+    for consulta in ["zafiro", "propuesta 2026", "Propuesta_Zafiro-2026.v2.pdf"] {
+        let encontrado = buscar(&c, &sesion(e.luis_ventas), consulta).await.unwrap();
+        assert_eq!(encontrado.fichas.len(), 1, "{consulta}");
+        assert_eq!(encontrado.fichas[0].documento, subida.documento);
+        let ajeno = buscar(&c, &sesion(e.beto_compras), consulta).await.unwrap();
+        assert!(ajeno.fichas.is_empty(), "{consulta}");
+    }
+}
+
+#[tokio::test]
+async fn pasarse_del_maximo_da_413_y_no_deja_nada() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.tamano_maximo_mb = NonZeroU16::new(2).unwrap();
+    let antes = cuantos_documentos(&b).await;
+    let ana = Cliente::nuevo(&b, e.ana_ventas, true).await;
+    let ruta = "/api/documentos?titulo=Lista&nombre=lista.csv";
+    let muy_grande = error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "El archivo pasa del límite de 2 MB.",
+    );
+    let trozos = |cuantos| {
+        let trozos = (0..cuantos).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 512 * 1024]));
+        Body::from_stream(futures_util::stream::iter(trozos))
+    };
+
+    assert_eq!(
+        ana.post(ruta, vec![b'a'; 2 * 1024 * 1024 + 1]).await,
+        muy_grande
+    );
+    // Sin tamaño anunciado, el límite se aplica al ir recibiendo.
+    assert_eq!(ana.post(ruta, trozos(5)).await, muy_grande);
+    assert_eq!(cuantos_documentos(&b).await, antes);
+    assert!(archivos_en(&b.carpeta.0).is_empty());
+
+    let (codigo, cuerpo) = ana.post(ruta, trozos(4)).await;
+    assert_eq!(codigo, StatusCode::CREATED);
+    assert_eq!(cuerpo["lectura"], "pendiente");
+}
+
+#[tokio::test]
+async fn lo_vacio_no_entra() {
     let b = base_de_prueba().await;
     let e = empresa(&b).await;
     let c = b.contexto();
@@ -601,10 +743,6 @@ async fn vacio_o_demasiado_grande_no_entra() {
     for vacio in [&b""[..], b"  \n", b"\t\r\n", b"\xef\xbb\xbf \n"] {
         falla!(subir(vacio).await, ErrorSubida::Vacio);
     }
-    falla!(
-        subir(&vec![b'a'; TAMANO_MAXIMO + 1]).await,
-        ErrorSubida::DemasiadoGrande
-    );
 
     assert_eq!(cuantos_documentos(&b).await, antes);
     assert!(archivos_en(&b.carpeta.0).is_empty());
@@ -1434,7 +1572,7 @@ async fn la_api_sube_notas() {
     let id: Uuid = primera["documento"].as_str().unwrap().parse().unwrap();
     assert_eq!(
         primera,
-        json!({ "documento": id, "estado": "listo", "repetido": false })
+        json!({ "documento": id, "estado": "listo", "repetido": false, "lectura": "lista" })
     );
     let fragmento = fragmentos(&b, id).await[0].clone();
     assert!(fragmento.starts_with("Lista de año\n"), "{fragmento}");
@@ -1443,7 +1581,7 @@ async fn la_api_sube_notas() {
         ana.post(ruta, TEXTO).await,
         (
             StatusCode::OK,
-            json!({ "documento": id, "estado": "listo", "repetido": true })
+            json!({ "documento": id, "estado": "listo", "repetido": true, "lectura": "lista" })
         )
     );
 
@@ -1454,7 +1592,7 @@ async fn la_api_sube_notas() {
         cuerpo["documento"] = Value::Null;
         assert_eq!(
             cuerpo,
-            json!({ "documento": null, "estado": "por_revisar", "repetido": false })
+            json!({ "documento": null, "estado": "por_revisar", "repetido": false, "lectura": "lista" })
         );
     }
 }
@@ -1477,25 +1615,6 @@ async fn la_api_explica_por_que_no_acepta_una_nota() {
         ana.post(ruta, " \n").await,
         error(StatusCode::UNPROCESSABLE_ENTITY, "El archivo está vacío.")
     );
-    let muy_grande = error(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "El archivo pasa del límite de 10 MB.",
-    );
-    assert_eq!(
-        ana.post(ruta, vec![b'a'; TAMANO_MAXIMO + 1]).await,
-        muy_grande
-    );
-    assert_eq!(
-        ana.post(ruta, "%PDF-1.7").await,
-        error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Por ahora aquí solo se aceptan notas de texto."
-        )
-    );
-    // Sin tamaño anunciado, el límite se aplica al ir leyendo.
-    let trozos = (0..11).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 1024 * 1024]));
-    let cuerpo = Body::from_stream(futures_util::stream::iter(trozos));
-    assert_eq!(ana.post(ruta, cuerpo).await, muy_grande);
     assert_eq!(ana.post("/api/documentos", TEXTO).await, titulo_malo);
     assert_eq!(
         ana.post("/api/documentos?titulo=%0A", TEXTO).await,
@@ -1523,8 +1642,8 @@ async fn la_api_acepta_hasta_10_mb() {
     let e = empresa(&b).await;
     let ana = Cliente::nuevo(&b, e.ana_ventas, true).await;
     let renglon = "Renglón de una bitácora muy larga.\n";
-    let mut texto = renglon.repeat(TAMANO_MAXIMO / renglon.len());
-    texto.extend(std::iter::repeat_n('.', TAMANO_MAXIMO - texto.len()));
+    let mut texto = renglon.repeat(NOTA_MAXIMA / renglon.len());
+    texto.extend(std::iter::repeat_n('.', NOTA_MAXIMA - texto.len()));
 
     let (codigo, subida) = ana
         .post("/api/documentos?titulo=Bit%C3%A1cora", texto.clone())

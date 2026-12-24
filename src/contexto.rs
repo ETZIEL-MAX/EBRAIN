@@ -17,16 +17,22 @@ pub struct Contexto {
     pub bases: Bases,
     pub registro: Registro,
     pub originales: Originales,
-    /// Para cualquier petición con sesión. Los otros dos se suman a este.
+    /// Para cualquier petición con sesión. Los demás se suman a este.
     pub peticiones: Turnos,
-    /// Uno por sujeto y dos en total: cada subida ocupa además memoria y disco.
+    /// Uno por sujeto y ocho en total, desde que empieza a llegar el archivo hasta la respuesta.
     pub subidas: Turnos,
+    /// Dos en total, para guardar lo que ya llegó. Va aparte para que quien envía lento no
+    /// detenga a los demás. Los otros seis esperan.
+    pub procesos: Turnos,
     /// Para usar una conexión de lectura después de validar el token.
     pub lecturas: Lecturas,
     pub zona_horaria: String,
     /// Nombres públicos con los que se puede llegar a `/mcp`.
     pub hosts: Arc<[String]>,
     pub espera_cuerpo: Duration,
+    pub espera_trozo: Duration,
+    pub espera_archivo: Duration,
+    pub tamano_maximo_mb: u16,
     pub paso: Duration,
 }
 
@@ -39,11 +45,15 @@ impl Contexto {
             bases,
             originales: Originales::en(&config.datos),
             peticiones: Turnos::por_sujeto(cupo(4, 16)),
-            subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 0)),
+            subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(8, 0)),
+            procesos: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 6)),
             lecturas: Lecturas::nuevas(),
             zona_horaria: config.zona_horaria.clone(),
             hosts: config.hosts.as_slice().into(),
             espera_cuerpo: config.espera_cuerpo,
+            espera_trozo: config.espera_trozo,
+            espera_archivo: config.espera_archivo,
+            tamano_maximo_mb: config.tamano_maximo_mb.get(),
             paso: config.paso,
         }
     }

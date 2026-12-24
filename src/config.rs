@@ -77,6 +77,11 @@ pub struct Config {
     pub espera_cabeceras: Duration,
     /// Lo que se espera a que llegue el cuerpo.
     pub espera_cuerpo: Duration,
+    /// Si es un archivo, lo que se espera sin recibir nada y lo que se espera en total.
+    pub espera_trozo: Duration,
+    pub espera_archivo: Duration,
+    /// De cada archivo que se sube.
+    pub tamano_maximo_mb: NonZeroU16,
     /// Las lecturas responden en múltiplos de este tiempo. Con cero, lo que tardan podría
     /// revelar lo que no se puede ver: solo para pruebas.
     pub paso: Duration,
@@ -116,6 +121,12 @@ impl Config {
             )?,
             espera_cabeceras: Duration::from_secs(10),
             espera_cuerpo: Duration::from_mins(1),
+            espera_trozo: Duration::from_secs(30),
+            espera_archivo: Duration::from_mins(10),
+            tamano_maximo_mb: interpretar(
+                "CEREBRO_TAMANO_MAXIMO_MB",
+                &texto("CEREBRO_TAMANO_MAXIMO_MB", "100"),
+            )?,
             paso: Duration::from_millis(
                 interpretar::<u16>("CEREBRO_PASO_MS", &texto("CEREBRO_PASO_MS", "100"))?.into(),
             ),
@@ -229,6 +240,7 @@ mod tests {
         assert_eq!(config.lector.file_stem().unwrap(), "cerebro-lector");
         assert_eq!(config.zona_horaria, "America/Mexico_City");
         assert_eq!(config.conexiones_maximas.get(), 256);
+        assert_eq!(config.tamano_maximo_mb.get(), 100);
         assert_eq!(config.paso, Duration::from_millis(100));
         assert_eq!(config.conexiones_de_lectura, 10);
         assert_eq!(config.conexiones_por_reserva, 5);

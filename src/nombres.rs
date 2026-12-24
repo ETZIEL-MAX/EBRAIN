@@ -4,8 +4,21 @@
 /// Sin espacios alrededor, o `None` si no queda nada o trae algo que no se ve.
 pub fn limpiar(nombre: &str) -> Option<&str> {
     let nombre = nombre.trim();
-    let se_ve = |c: char| !c.is_control() && !es_invisible(c);
     (!nombre.is_empty() && nombre.chars().all(se_ve)).then_some(nombre)
+}
+
+/// El nombre de un archivo, sin su carpeta ni lo que no se ve. Los que vienen de Windows o de
+/// WhatsApp traen a veces caracteres invisibles: no es culpa de quien sube. `None` si no queda
+/// nada.
+pub fn de_archivo(nombre: &str) -> Option<String> {
+    let nombre = nombre.rsplit(['/', '\\']).next()?;
+    let visible: String = nombre.chars().filter(|c| se_ve(*c)).collect();
+    let visible = visible.trim();
+    (!visible.is_empty()).then(|| visible.to_owned())
+}
+
+fn se_ve(c: char) -> bool {
+    !c.is_control() && !es_invisible(c)
 }
 
 /// Lo que no se ve o cambia el orden en que se lee lo demás. Son los caracteres que

@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use cerebro::administracion::Administracion;
 use cerebro::contexto::Contexto;
 use cerebro::{api, servidor};
-use comun::{BasePrueba, base_de_prueba, empresa};
+use comun::{BasePrueba, base_de_prueba, empresa, persona};
 use sqlx::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -105,6 +105,7 @@ async fn no_espera_para_siempre_el_cuerpo() {
     let mut b = base_de_prueba().await;
     let e = empresa(&b).await;
     b.config.espera_cuerpo = Duration::from_millis(500);
+    b.config.espera_trozo = Duration::from_millis(500);
     let token = token(&b, e.ana_ventas).await;
     let servidor = Servidor::abrir(&b).await;
 
@@ -239,7 +240,15 @@ async fn hay_un_maximo_de_subidas_a_la_vez() {
     lleno(&empezar(&ana).await.1);
     let (de_beto, respuesta) = empezar(&beto).await;
     assert!(respuesta.starts_with("HTTP/1.1 100 "), "{respuesta}");
-    // Dos en total.
+    // Ocho en total.
+    let mut otras = Vec::new();
+    for numero in 0..6 {
+        let otra = persona(&b, &format!("Persona {numero}"), e.ventas, "lector").await;
+        otras.push(empezar(&token(&b, otra).await).await);
+    }
+    for (_, respuesta) in &otras {
+        assert!(respuesta.starts_with("HTTP/1.1 100 "), "{respuesta}");
+    }
     lleno(&empezar(&luis).await.1);
 
     // Al terminar una queda libre su lugar.
@@ -256,6 +265,50 @@ async fn hay_un_maximo_de_subidas_a_la_vez() {
         assert!(Instant::now() < limite, "el turno no quedó libre");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn quien_envia_lento_no_detiene_a_otros() {
+    let b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    let servidor = Servidor::abrir(&b).await;
+    let mut lentos = Vec::new();
+    for numero in 0..5 {
+        let lento = persona(&b, &format!("Lento {numero}"), e.ventas, "lector").await;
+        let inicio = cabeceras(
+            "/api/documentos?titulo=Nota",
+            &token(&b, lento).await,
+            1_000_000,
+        );
+        lentos.push(servidor.conectar(&format!("{inicio}\r\nlento")).await);
+    }
+    // Que ya los esté atendiendo.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let ana = token(&b, e.ana_ventas).await;
+    let inicio = cabeceras("/api/documentos?titulo=Nota", &ana, 4);
+    let mut conexion = servidor.conectar(&format!("{inicio}\r\nnota")).await;
+    let respuesta = lo_siguiente(&mut conexion).await;
+    assert!(respuesta.starts_with("HTTP/1.1 201 "), "{respuesta}");
+}
+
+/// Quien manda poco a poco no se queda para siempre, aunque nunca deje de mandar.
+#[tokio::test]
+async fn recibir_tiene_un_limite_en_total() {
+    let mut b = base_de_prueba().await;
+    let e = empresa(&b).await;
+    b.config.espera_archivo = Duration::from_secs(1);
+    let ana = token(&b, e.ana_ventas).await;
+    let trozos = futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Some((Ok::<_, std::io::Error>("a"), ()))
+    });
+
+    let peticion = subida(&ana, Body::from_stream(trozos));
+    let respuesta = timeout(PACIENCIA, api::rutas(b.contexto()).oneshot(peticion)).await;
+
+    let codigo = respuesta.expect("no se cortó").unwrap().status();
+    assert_eq!(codigo, StatusCode::REQUEST_TIMEOUT);
 }
 
 /// Desconectarse no debe servir para saltarse el límite: el trabajo sigue en la base.

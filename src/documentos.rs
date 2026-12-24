@@ -21,13 +21,16 @@ use crate::busqueda::tiene_codigo;
 use crate::contexto::Contexto;
 use crate::fragmentar::{Fragmento, fragmentar};
 use crate::grafo::{Extraccion, extraer_todo};
+use crate::lector::extension_simple;
 use crate::nombres;
-use crate::originales::Guardado;
+use crate::originales::{Guardado, Recepcion};
 use crate::paso::hasta_el_paso;
 use crate::sesion::{ErrorSesion, Sesion};
 
-pub const TAMANO_MAXIMO: usize = 10 * 1024 * 1024;
+/// De un texto más largo que esto se encarga el lector de archivos.
+pub const NOTA_MAXIMA: usize = 10 * 1024 * 1024;
 const TITULO_MAXIMO: usize = 200;
+const NOMBRE_MAXIMO: usize = 200;
 const AREAS_MAXIMAS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,12 +40,35 @@ pub enum Estado {
     Listo,
 }
 
+/// En qué va la lectura de un archivo. Las notas se leen al subirlas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoLectura {
+    Lista,
+    Pendiente,
+    /// Nadie sabe leer ese formato todavía.
+    SinLector,
+    Error,
+}
+
+impl EstadoLectura {
+    fn de(lectura: &str) -> Self {
+        match lectura {
+            "lista" => Self::Lista,
+            "sin_lector" => Self::SinLector,
+            "error" => Self::Error,
+            _ => Self::Pendiente,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Subida {
     pub documento: Uuid,
     pub estado: Estado,
     /// Ya podía ver ese contenido, así que no se creó otro documento.
     pub repetido: bool,
+    pub lectura: EstadoLectura,
     /// Dice que la nota menciona más de lo que se conecta.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aviso: Option<&'static str>,
@@ -65,8 +91,6 @@ pub enum ErrorSubida {
     Sesion(ErrorSesion),
     Titulo,
     Vacio,
-    DemasiadoGrande,
-    NoEsTexto,
     /// Otra subida lleva demasiado tiempo guardando en el grafo.
     GrafoOcupado,
     Archivo(io::Error),
@@ -116,44 +140,50 @@ impl From<sqlx::Error> for ErrorAccion {
     }
 }
 
-/// Guarda una nota. Queda publicada solo si quien la sube es el dueño o responsable del
-/// área; si no, espera en «por revisar», también cuando el área pedida es ajena o no existe.
-pub async fn subir_texto(
+pub fn revisar_titulo(titulo: &str) -> Result<&str, ErrorSubida> {
+    nombres::limpiar(titulo)
+        .filter(|titulo| titulo.chars().count() <= TITULO_MAXIMO)
+        .ok_or(ErrorSubida::Titulo)
+}
+
+/// Guarda un archivo. Las notas de texto se leen aquí; lo demás queda en la cola del lector, y
+/// mientras tanto se encuentra por su ficha.
+///
+/// Queda publicado solo si quien lo sube es el dueño o responsable del área; si no, espera en
+/// «por revisar», también cuando el área pedida es ajena o no existe.
+pub async fn subir(
     contexto: &Contexto,
     sesion: &Sesion,
     titulo: &str,
-    bytes: &[u8],
+    nombre: Option<&str>,
+    recibido: Recepcion,
     area: Option<Uuid>,
 ) -> Result<Subida, ErrorSubida> {
     if !sesion.puede_subir {
         return Err(ErrorSesion::SinPermiso.into());
     }
-    let titulo = nombres::limpiar(titulo)
-        .filter(|titulo| titulo.chars().count() <= TITULO_MAXIMO)
-        .ok_or(ErrorSubida::Titulo)?;
-    if bytes.len() > TAMANO_MAXIMO {
-        return Err(ErrorSubida::DemasiadoGrande);
-    }
+    let titulo = revisar_titulo(titulo)?;
+    let nombre = nombre.and_then(nombres::de_archivo);
+    let extension = nombre
+        .as_deref()
+        .and_then(|nombre| nombre.rsplit_once('.'))
+        .and_then(|(_, extension)| extension_simple(extension));
+    let nombre: Option<String> = nombre.map(|n| n.chars().take(NOMBRE_MAXIMO).collect());
 
-    let originales = contexto.originales.clone();
-    let contenido = bytes.to_vec();
+    let tamano = recibido.tamano();
     let de_la_ficha = titulo.to_owned();
+    let de_la_nota = extension.clone();
     // Leer, dividir y escribir en disco detendría las demás peticiones.
     let (guardado, fragmentos, (extracciones, incompleta)) =
         tokio::task::spawn_blocking(move || {
-            let texto = leer_texto(&contenido).ok_or(ErrorSubida::NoEsTexto)?;
-            if texto.trim().is_empty() {
-                return Err(ErrorSubida::Vacio);
-            }
-            let guardado = originales
-                .guardar(&contenido)
-                .map_err(ErrorSubida::Archivo)?;
-            let fragmentos = fragmentar(&texto);
+            let nota = leer_nota(&recibido, de_la_nota.as_deref())?;
+            let guardado = recibido.terminar().map_err(ErrorSubida::Archivo)?;
+            let fragmentos = nota.map(|texto| fragmentar(&texto));
             // El título está en el primer fragmento, que se escribe en la base.
-            let textos =
-                once(de_la_ficha.as_str()).chain(fragmentos.iter().map(|f| f.texto.as_str()));
+            let textos = once(de_la_ficha.as_str())
+                .chain(fragmentos.iter().flatten().map(|f| f.texto.as_str()));
             let extraido = extraer_todo(textos);
-            Ok((guardado, fragmentos, extraido))
+            Ok::<_, ErrorSubida>((guardado, fragmentos, extraido))
         })
         .await
         .map_err(|error| ErrorSubida::Archivo(error.into()))??;
@@ -161,21 +191,29 @@ pub async fn subir_texto(
     // Si algo falla de aquí en adelante, el original se queda: puede ser el de otra subida.
     let mut tx = contexto.bases.escribir_sesion(sesion).await?;
     let aviso = incompleta.then_some(NO_CUPO_TODO);
-    if let Some((documento, estado)) = repetida(&mut tx, &guardado.huella, area).await? {
+    if let Some((documento, estado, lectura)) = repetida(&mut tx, &guardado.huella, area).await? {
         return Ok(Subida {
             documento,
             estado,
             repetido: true,
+            lectura,
             aviso,
         });
     }
-    let nota = Nota {
+    let archivo = Archivo {
         titulo,
+        nombre: nombre.as_deref(),
+        extension: extension.as_deref(),
         guardado: &guardado,
-        tamano: bytes.len(),
+        tamano,
         zona_horaria: &contexto.zona_horaria,
     };
-    let (documento, fragmentos) = agregar(&mut tx, sesion.sujeto, nota, fragmentos).await?;
+    let lectura = if fragmentos.is_some() {
+        EstadoLectura::Lista
+    } else {
+        EstadoLectura::Pendiente
+    };
+    let (documento, fragmentos) = agregar(&mut tx, sesion.sujeto, archivo, fragmentos).await?;
     let turno = conectar(&mut tx, documento, &fragmentos, &extracciones).await?;
     let estado = publicar(&mut tx, documento, area).await?;
     if let Some(desde) = turno {
@@ -189,6 +227,7 @@ pub async fn subir_texto(
         documento,
         estado,
         repetido: false,
+        lectura,
         aviso,
     })
 }
@@ -207,7 +246,7 @@ pub fn tiempo_en_el_grafo(paso: Duration, extracciones: &[Extraccion]) -> Durati
 }
 
 /// Cómo empiezan los archivos que no son texto aunque no tengan caracteres nulos.
-const NO_SON_TEXTO: [&[u8]; 10] = [
+const NO_SON_TEXTO: [&[u8]; 11] = [
     b"%PDF-",
     // ZIP, y con él Word, Excel y PowerPoint. El segundo es el de uno vacío.
     b"PK\x03\x04",
@@ -219,7 +258,41 @@ const NO_SON_TEXTO: [&[u8]; 10] = [
     b"\x1f\x8b", // gzip
     b"7z\xbc\xaf\x27\x1c",
     b"Rar!\x1a\x07",
+    b"{\\rtf",
 ];
+
+/// Son texto, pero el lector les saca más: filas, asuntos o los datos de una factura.
+const CON_FORMATO: [&str; 9] = [
+    "csv", "eml", "htm", "html", "rtf", "svg", "tsv", "xhtml", "xml",
+];
+
+/// El texto, si es una nota. `None` si le toca al lector de archivos.
+fn leer_nota(recibido: &Recepcion, extension: Option<&str>) -> Result<Option<String>, ErrorSubida> {
+    if recibido.tamano() == 0 {
+        return Err(ErrorSubida::Vacio);
+    }
+    if recibido.tamano() > NOTA_MAXIMA as u64 {
+        return Ok(None);
+    }
+    let bytes = recibido.leer().map_err(ErrorSubida::Archivo)?;
+    let Some(texto) = leer_texto(&bytes) else {
+        return Ok(None);
+    };
+    let inicio = texto.trim_start();
+    if inicio.is_empty() {
+        return Err(ErrorSubida::Vacio);
+    }
+    let empieza = |con: &str| {
+        inicio
+            .get(..con.len())
+            .is_some_and(|parte| parte.eq_ignore_ascii_case(con))
+    };
+    let con_formato = extension.is_some_and(|extension| CON_FORMATO.contains(&extension))
+        || ["<?xml", "<!doctype html", "<html"]
+            .into_iter()
+            .any(empieza);
+    Ok((!con_formato).then_some(texto))
+}
 
 /// `None` si no parece texto. Lo es si trae la marca de UTF-16, si es UTF-8 válido o, en
 /// otro caso, se toma como Windows-1252, aunque traiga la marca de UTF-8.
@@ -243,57 +316,92 @@ async fn repetida(
     tx: &mut PgConnection,
     huella: &[u8],
     pedida: Option<Uuid>,
-) -> sqlx::Result<Option<(Uuid, Estado)>> {
-    let fila: Option<(Uuid, bool)> =
-        sqlx::query_as("SELECT documento, publicado FROM documento_repetido($1, $2)")
-            .bind(huella)
-            .bind(pedida)
-            .fetch_optional(tx)
-            .await?;
-    Ok(fila.map(|(documento, publicado)| {
+) -> sqlx::Result<Option<(Uuid, Estado, EstadoLectura)>> {
+    let fila: Option<(Uuid, bool, String)> = sqlx::query_as(
+        "SELECT r.documento, r.publicado, v.lectura
+         FROM documento_repetido($1, $2) r
+         JOIN versiones v ON v.documento_id = r.documento AND v.vigente",
+    )
+    .bind(huella)
+    .bind(pedida)
+    .fetch_optional(tx)
+    .await?;
+    Ok(fila.map(|(documento, publicado, lectura)| {
         let estado = if publicado {
             Estado::Listo
         } else {
             Estado::PorRevisar
         };
-        (documento, estado)
+        (documento, estado, EstadoLectura::de(&lectura))
     }))
 }
 
-struct Nota<'a> {
+struct Archivo<'a> {
     titulo: &'a str,
+    nombre: Option<&'a str>,
+    extension: Option<&'a str>,
     guardado: &'a Guardado,
-    tamano: usize,
+    tamano: u64,
     zona_horaria: &'a str,
 }
 
-/// Agrega el documento «por revisar», con su versión y sus fragmentos. Devuelve también los
-/// identificadores de los fragmentos, en orden.
+impl Archivo<'_> {
+    /// Lo que dice la ficha antes de la fecha.
+    fn que_es(&self, es_nota: bool) -> String {
+        match self.nombre {
+            Some(nombre) => format!("Archivo {nombre}, subido"),
+            None if es_nota => "Nota de texto, subida".to_owned(),
+            None => "Archivo, subido".to_owned(),
+        }
+    }
+
+    /// PostgreSQL toma «factura_acme.pdf» como una sola palabra: así se encuentra por cada una.
+    fn palabras(&self) -> Option<String> {
+        let nombre = self.nombre?;
+        let separadas = nombre.replace(['_', '-', '.'], " ");
+        (separadas != nombre).then_some(separadas)
+    }
+}
+
+/// Agrega el documento «por revisar», con su versión y sus fragmentos; sin ellos, queda en la
+/// cola del lector. Devuelve también los identificadores de los fragmentos, en orden.
 async fn agregar(
     tx: &mut PgConnection,
     sujeto: Uuid,
-    nota: Nota<'_>,
-    fragmentos: Vec<Fragmento>,
+    archivo: Archivo<'_>,
+    fragmentos: Option<Vec<Fragmento>>,
 ) -> sqlx::Result<(Uuid, Vec<Uuid>)> {
     let [documento, version, ficha] = [(); 3].map(|()| Uuid::new_v4());
     sqlx::query(
         "INSERT INTO documentos (id, titulo, clase, subido_por) VALUES ($1, $2, 'archivo', $3)",
     )
     .bind(documento)
-    .bind(nota.titulo)
+    .bind(archivo.titulo)
     .bind(sujeto)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO versiones (id, documento_id, numero, huella, tipo_mime, tamano,
-                                ruta_relativa, lectura, vigente)
-         VALUES ($1, $2, 1, $3, 'text/plain', $4, $5, 'lista', true)",
+                                ruta_relativa, lectura, extension, vigente)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, true)",
     )
     .bind(version)
     .bind(documento)
-    .bind(&nota.guardado.huella)
-    .bind(nota.tamano as i64)
-    .bind(&nota.guardado.ruta_relativa)
+    .bind(&archivo.guardado.huella)
+    // El de los demás lo dice el lector.
+    .bind(if fragmentos.is_some() {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    })
+    .bind(archivo.tamano as i64)
+    .bind(&archivo.guardado.ruta_relativa)
+    .bind(if fragmentos.is_some() {
+        "lista"
+    } else {
+        "pendiente"
+    })
+    .bind(archivo.extension)
     .execute(&mut *tx)
     .await?;
 
@@ -301,17 +409,24 @@ async fn agregar(
     sqlx::query(
         "INSERT INTO fragmentos (id, version_id, documento_id, orden, ubicacion, texto)
          SELECT $1, $2, $3, 0, '{}',
-                format(E'%s\\nNota de texto, subida el %s por %s',
-                       $4, to_char(now() AT TIME ZONE $5, 'YYYY-MM-DD'), mi_nombre())",
+                concat_ws(E'\\n', $4,
+                          format('%s el %s por %s', $6,
+                                 to_char(now() AT TIME ZONE $5, 'YYYY-MM-DD'), mi_nombre()),
+                          $7)",
     )
     .bind(ficha)
     .bind(version)
     .bind(documento)
-    .bind(nota.titulo)
-    .bind(nota.zona_horaria)
+    .bind(archivo.titulo)
+    .bind(archivo.zona_horaria)
+    .bind(archivo.que_es(fragmentos.is_some()))
+    .bind(archivo.palabras())
     .execute(&mut *tx)
     .await?;
 
+    let Some(fragmentos) = fragmentos else {
+        return Ok((documento, vec![ficha]));
+    };
     // Todos en una sola orden. Casi todo lo que tarda es PostgreSQL preparando el texto para
     // buscarlo en español.
     let ids: Vec<Uuid> = fragmentos.iter().map(|_| Uuid::new_v4()).collect();

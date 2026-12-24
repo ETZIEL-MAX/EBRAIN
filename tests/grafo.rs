@@ -10,15 +10,13 @@ use cerebro::administracion::Administracion;
 use cerebro::busqueda::{buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
-use cerebro::documentos::{
-    ErrorSubida, Subida, a_papelera, cambiar_areas, confirmar, restaurar, subir_texto,
-};
+use cerebro::documentos::{ErrorSubida, Subida, a_papelera, cambiar_areas, confirmar, restaurar};
 use cerebro::grafo::{ErrorGrafo, FichaNodo, Sentido, Vecinos, vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
     BasePrueba, Cliente, Empresa, abrir_conexiones, base_de_prueba, clientes, contar_trabajo,
-    dar_tokens, fragmento_de, ia, leer, persona, sesion,
+    dar_tokens, fragmento_de, ia, leer, persona, sesion, subir_texto,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};

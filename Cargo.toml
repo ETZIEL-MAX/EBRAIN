@@ -12,6 +12,7 @@ anyhow = "1.0.105"
 axum = "0.8.9"
 base64 = "0.23.1"
 encoding_rs = "0.8.44"
+futures-util = "0.3.34"
 getrandom = "0.4.4"
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
@@ -25,7 +26,6 @@ unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]
-futures-util = "0.3.34"
 tower = { version = "0.5.3", features = ["util"] }
 
 [profile.dev]

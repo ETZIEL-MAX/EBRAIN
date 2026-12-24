@@ -22,6 +22,7 @@ use cerebro::api;
 use cerebro::config::{Config, Usuario};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
+use cerebro::documentos::{self, ErrorSubida, Subida};
 use cerebro::preparar;
 use cerebro::sesion::{Sesion, TipoSujeto};
 use futures_util::future::join_all;
@@ -615,6 +616,33 @@ impl Cliente {
     pub async fn post(&self, ruta: &str, cuerpo: impl Into<Body>) -> (StatusCode, String) {
         leer(self.enviar(Request::post(ruta), cuerpo.into()).await).await
     }
+}
+
+/// Sube un archivo que ya llegó completo.
+pub async fn subir_archivo(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    titulo: &str,
+    nombre: Option<&str>,
+    bytes: &[u8],
+    area: Option<Uuid>,
+) -> Result<Subida, ErrorSubida> {
+    let mut recibido = contexto
+        .originales
+        .recibir()
+        .map_err(ErrorSubida::Archivo)?;
+    recibido.escribir(bytes).map_err(ErrorSubida::Archivo)?;
+    documentos::subir(contexto, sesion, titulo, nombre, recibido, area).await
+}
+
+pub async fn subir_texto(
+    contexto: &Contexto,
+    sesion: &Sesion,
+    titulo: &str,
+    bytes: &[u8],
+    area: Option<Uuid>,
+) -> Result<Subida, ErrorSubida> {
+    subir_archivo(contexto, sesion, titulo, None, bytes, area).await
 }
 
 pub async fn leer(respuesta: Response) -> (StatusCode, String) {

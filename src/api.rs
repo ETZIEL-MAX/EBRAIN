@@ -1,9 +1,10 @@
 //! Rutas HTTP.
 
+use std::io;
 use std::ops::Deref;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, HttpBody};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -13,10 +14,11 @@ use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::apuntes::{self, Activos, Agregado, Apunte, DeOtro, NuevoApunte};
@@ -24,10 +26,11 @@ use crate::auditoria::{Entrega, Notas, con_registro};
 use crate::busqueda::{self, FragmentoAbierto, Resultado};
 use crate::contexto::Contexto;
 use crate::db::Bases;
-use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida, TAMANO_MAXIMO};
+use crate::documentos::{self, ErrorAccion, ErrorSubida, Subida};
 use crate::error::ErrorApi;
 use crate::grafo::{self, FichaNodo, Vecinos};
 use crate::mcp;
+use crate::originales::Recepcion;
 use crate::paso::{a_paso, hasta_el_paso};
 use crate::sesion::{self, ErrorSesion, Sesion};
 use crate::turnos::Turno;
@@ -50,10 +53,8 @@ pub fn rutas(contexto: Contexto) -> Router {
         .route("/api/fragmentos/{id}", get(abrir_fragmento))
         .route("/api/nodos/{id}", get(ver_ficha))
         .route("/api/nodos/{id}/vecinos", get(vecinos))
-        .route(
-            "/api/documentos",
-            post(subir).layer(DefaultBodyLimit::max(TAMANO_MAXIMO)),
-        )
+        // Lleva su propio límite, que se puede configurar.
+        .route("/api/documentos", post(subir))
         .route(
             "/api/documentos/{id}/confirmar",
             post(confirmar).layer(DefaultBodyLimit::max(JSON_MAXIMO)),
@@ -103,11 +104,18 @@ async fn salud(State(bases): State<Bases>) -> Result<Json<Value>, ErrorApi> {
     Ok(Json(json!({ "estado": "ok" })))
 }
 
+/// Lo que espera un archivo que ya llegó a que se guarden otros.
+const ESPERA_PROCESO: Duration = Duration::from_secs(30);
+/// Lo que se junta antes de escribirlo en disco.
+const A_LA_VEZ: usize = 1024 * 1024;
+
 #[derive(Deserialize)]
 struct DatosDeSubida {
     /// Si falta, la respuesta es la misma que si está vacío.
     #[serde(default)]
     titulo: String,
+    /// El del archivo, si es uno.
+    nombre: Option<String>,
     area: Option<Uuid>,
 }
 
@@ -123,30 +131,39 @@ async fn subir(
         return Err(ErrorApi::SinPermiso);
     }
     let Query(datos) = datos.map_err(|_| ErrorApi::MalEscrita)?;
+    documentos::revisar_titulo(&datos.titulo)?;
     let turno = contexto
         .subidas
         .tomar(sesion.sujeto)
         .await
         .ok_or(ErrorApi::MuchasSubidas)?;
-    let bytes = a_tiempo(contexto.espera_cuerpo, Bytes::from_request(peticion, &()))
-        .await?
-        .map_err(|rechazo| match rechazo.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => ErrorApi::DemasiadoGrande,
-            _ => ErrorApi::MalEscrita,
-        })?;
+    let recibido = recibir(&contexto, peticion.into_body()).await?;
+    let proceso = contexto
+        .procesos
+        .esperar(sesion.sujeto, ESPERA_PROCESO)
+        .await
+        .ok_or(ErrorApi::MuchasSubidas)?;
     // En su propia tarea: si quien sube se desconecta, el trabajo termina igual y los turnos no
-    // quedan libres antes de tiempo. El de subir se queda completo hasta la respuesta, también
-    // el lugar que es de todos: son dos, y una persona puede ocuparlos con dos tokens.
+    // quedan libres antes de tiempo. Los de subir se quedan completos hasta la respuesta, también
+    // los lugares que son de todos: son pocos, y una persona puede ocupar dos con dos tokens.
     let notas = sesion.notas().clone();
     let subida = tokio::spawn(async move {
         // El paso se cuenta desde que llegó el archivo: si contara el envío, quien sube elegiría
         // dónde cae el borde.
+        let nombre = datos.nombre.as_deref();
         let subida = a_paso(
             contexto.paso,
-            documentos::subir_texto(&contexto, &sesion, &datos.titulo, &bytes, datos.area),
+            documentos::subir(
+                &contexto,
+                &sesion,
+                &datos.titulo,
+                nombre,
+                recibido,
+                datos.area,
+            ),
         )
         .await;
-        drop((turno, sesion));
+        drop((proceso, turno, sesion));
         subida
     });
     let subida = subida
@@ -159,6 +176,57 @@ async fn subir(
         StatusCode::CREATED
     };
     Ok((codigo, Json(subida)))
+}
+
+/// Pasa el archivo al disco conforme llega.
+async fn recibir(contexto: &Contexto, cuerpo: Body) -> Result<Recepcion, ErrorApi> {
+    let maximo = u64::from(contexto.tamano_maximo_mb) * 1024 * 1024;
+    let muy_grande = || ErrorApi::DemasiadoGrande(contexto.tamano_maximo_mb);
+    // Es lo que anuncia quien envía, si anuncia algo.
+    if cuerpo.size_hint().lower() > maximo {
+        return Err(muy_grande());
+    }
+    let originales = contexto.originales.clone();
+    let mut recibido = en_disco(move || originales.recibir()).await?;
+    let mut trozos = cuerpo.into_data_stream();
+    let limite = Instant::now() + contexto.espera_archivo;
+    let mut juntos = Vec::new();
+    loop {
+        let hasta = limite.min(Instant::now() + contexto.espera_trozo);
+        let trozo = timeout_at(hasta, trozos.next())
+            .await
+            .map_err(|_| ErrorApi::Tardanza)?
+            .transpose()
+            .map_err(|_| ErrorApi::MalEscrita)?;
+        let termino = trozo.is_none();
+        // Se copia: guardar los trozos como llegan retendría la memoria de la conexión.
+        juntos.extend_from_slice(&trozo.unwrap_or_default());
+        if recibido.tamano() + juntos.len() as u64 > maximo {
+            return Err(muy_grande());
+        }
+        if termino || juntos.len() >= A_LA_VEZ {
+            (recibido, juntos) = en_disco(move || {
+                recibido.escribir(&juntos)?;
+                juntos.clear();
+                Ok((recibido, juntos))
+            })
+            .await?;
+        }
+        if termino {
+            return Ok(recibido);
+        }
+    }
+}
+
+/// Escribir en disco detendría las demás peticiones.
+async fn en_disco<T: Send + 'static>(
+    trabajo: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ErrorSubida> {
+    tokio::task::spawn_blocking(trabajo)
+        .await
+        .map_err(io::Error::from)
+        .and_then(|resultado| resultado)
+        .map_err(ErrorSubida::Archivo)
 }
 
 /// Sin esto, una petición que nunca termina ocuparía memoria para siempre.

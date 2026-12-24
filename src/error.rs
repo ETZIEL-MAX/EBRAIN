@@ -1,5 +1,7 @@
 //! Respuestas de error de la API.
 
+use std::borrow::Cow;
+
 use axum::Json;
 use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -29,7 +31,8 @@ pub enum ErrorApi {
     MalEscrita,
     /// Se entiende, pero lo que trae no sirve. Lleva la explicación.
     NoValido(&'static str),
-    DemasiadoGrande,
+    /// Lleva el máximo, en MB.
+    DemasiadoGrande(u16),
     /// Lo mismo, pero de un mensaje de MCP.
     MensajeLargo,
     SinTipoJson,
@@ -80,11 +83,7 @@ impl From<ErrorSubida> for ErrorApi {
                 "El título no puede estar vacío, pasar de 200 caracteres ni tener saltos de línea o \
                  caracteres invisibles.",
             ),
-            ErrorSubida::NoEsTexto => {
-                Self::NoValido("Por ahora aquí solo se aceptan notas de texto.")
-            }
             ErrorSubida::Vacio => Self::NoValido("El archivo está vacío."),
-            ErrorSubida::DemasiadoGrande => Self::DemasiadoGrande,
             ErrorSubida::GrafoOcupado => Self::SubidaEnEspera,
             ErrorSubida::Archivo(causa) => {
                 eprintln!("No se pudo guardar un original: {causa}");
@@ -168,8 +167,11 @@ impl ErrorApi {
         self.partes().0
     }
 
-    pub fn mensaje(&self) -> &'static str {
-        self.partes().1
+    pub fn mensaje(&self) -> Cow<'static, str> {
+        match self {
+            Self::DemasiadoGrande(mb) => format!("El archivo pasa del límite de {mb} MB.").into(),
+            _ => self.partes().1.into(),
+        }
     }
 
     fn partes(&self) -> (StatusCode, &'static str) {
@@ -188,9 +190,10 @@ impl ErrorApi {
             ),
             Self::MalEscrita => (StatusCode::BAD_REQUEST, "La petición está mal escrita."),
             Self::NoValido(mensaje) => (StatusCode::UNPROCESSABLE_ENTITY, *mensaje),
-            Self::DemasiadoGrande => (
+            // `mensaje` le agrega el límite.
+            Self::DemasiadoGrande(_) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "El archivo pasa del límite de 10 MB.",
+                "El archivo es demasiado grande.",
             ),
             Self::MensajeLargo => (
                 StatusCode::PAYLOAD_TOO_LARGE,

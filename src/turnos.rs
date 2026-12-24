@@ -50,6 +50,11 @@ impl Turnos {
         self.tomar_antes(sujeto, Instant::now() + ESPERA).await
     }
 
+    /// Lo mismo, con otra paciencia.
+    pub async fn esperar(&self, sujeto: Uuid, espera: Duration) -> Option<Turno> {
+        self.tomar_antes(sujeto, Instant::now() + espera).await
+    }
+
     async fn tomar_antes(&self, sujeto: Uuid, limite: Instant) -> Option<Turno> {
         Some(Turno {
             _suyo: self.el_suyo(sujeto, limite).await?,

@@ -9,14 +9,14 @@ use axum::http::{StatusCode, header};
 use cerebro::busqueda::{ErrorBusqueda, Ficha, Resultado, abrir_fragmento, buscar, tokens_aprox};
 use cerebro::contexto::Contexto;
 use cerebro::db::Bases;
-use cerebro::documentos::{a_papelera, subir_texto, tiempo_en_el_grafo};
+use cerebro::documentos::{a_papelera, tiempo_en_el_grafo};
 use cerebro::fragmentar::CARACTERES_MAXIMOS;
 use cerebro::grafo::{Extraccion, extraer_todo, vecinos, ver_ficha};
 use cerebro::sesion::ErrorSesion;
 use cerebro::turnos::Lectura;
 use comun::{
     BasePrueba, Cliente, Empresa, Trabajo, abrir_conexiones, base_de_prueba, clientes,
-    contar_trabajo, dar_tokens, fragmento_de, sesion,
+    contar_trabajo, dar_tokens, fragmento_de, sesion, subir_texto,
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};

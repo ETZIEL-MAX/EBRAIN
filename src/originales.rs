@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -54,21 +54,65 @@ impl Originales {
         Ok(())
     }
 
-    /// Espera al disco: desde código asíncrono se llama con `spawn_blocking`.
-    pub fn guardar(&self, bytes: &[u8]) -> io::Result<Guardado> {
-        let huella = Sha256::digest(bytes).to_vec();
+    /// Para guardar un archivo conforme llega, sin tenerlo completo en memoria. Todo lo de una
+    /// recepción espera al disco: desde código asíncrono se llama con `spawn_blocking`.
+    pub fn recibir(&self) -> io::Result<Recepcion> {
+        crear_carpeta(&self.carpeta)?;
+        let temporal = Temporal::en(&self.carpeta);
+        Ok(Recepcion {
+            archivo: crear_archivo(&temporal.0)?,
+            temporal,
+            carpeta: self.carpeta.clone(),
+            suma: Sha256::new(),
+            tamano: 0,
+        })
+    }
+}
+
+/// Un archivo que está llegando. Si se suelta sin terminar, no queda nada.
+pub struct Recepcion {
+    // Va antes que el temporal: Windows no borra un archivo abierto.
+    archivo: File,
+    temporal: Temporal,
+    carpeta: PathBuf,
+    suma: Sha256,
+    tamano: u64,
+}
+
+impl Recepcion {
+    pub fn escribir(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.archivo.write_all(bytes)?;
+        self.suma.update(bytes);
+        self.tamano += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub fn tamano(&self) -> u64 {
+        self.tamano
+    }
+
+    /// Lo recibido hasta ahora.
+    pub fn leer(&self) -> io::Result<Vec<u8>> {
+        fs::read(&self.temporal.0)
+    }
+
+    /// Lo pone en su lugar definitivo.
+    pub fn terminar(self) -> io::Result<Guardado> {
+        let Self {
+            archivo,
+            temporal,
+            carpeta: originales,
+            suma,
+            ..
+        } = self;
+        archivo.sync_all()?;
+        drop(archivo);
+        let huella = suma.finalize().to_vec();
         let nombre: String = huella.iter().map(|byte| format!("{byte:02x}")).collect();
         let grupo = &nombre[..2];
         let ruta_relativa = format!("{grupo}/{nombre}");
-        let carpeta = self.carpeta.join(grupo);
+        let carpeta = originales.join(grupo);
         crear_carpeta(&carpeta)?;
-
-        // Va en la misma carpeta porque `rename` no cruza de un disco a otro.
-        let temporal = Temporal::en(&carpeta);
-        let mut archivo = crear_archivo(&temporal.0)?;
-        archivo.write_all(bytes)?;
-        archivo.sync_all()?;
-        drop(archivo);
 
         // Se reemplaza aunque ya esté: el que está podría haberse dañado, y saltarse el paso
         // diría, por la rapidez, que alguien más lo tenía.
@@ -76,18 +120,32 @@ impl Originales {
         if let Err(error) = fs::rename(&temporal.0, &destino) {
             // Windows no lo permite si otro programa lo tiene abierto, o si otra subida del
             // mismo contenido lo pone a la vez. Sirve el que está si de verdad es el mismo.
-            let esta_sano = fs::read(&destino).is_ok_and(|guardado| guardado == bytes);
+            let esta_sano = huella_de(&destino).is_ok_and(|guardada| guardada == huella);
             if !esta_sano {
                 return Err(error);
             }
         }
-        // En Linux, el nombre nuevo queda firme al sincronizar la carpeta.
+        // En Linux, los nombres nuevos quedan firmes al sincronizar su carpeta.
         #[cfg(unix)]
-        File::open(&carpeta)?.sync_all()?;
+        for carpeta in [&carpeta, &originales] {
+            File::open(carpeta)?.sync_all()?;
+        }
         Ok(Guardado {
             huella,
             ruta_relativa,
         })
+    }
+}
+
+fn huella_de(ruta: &Path) -> io::Result<Vec<u8>> {
+    let mut suma = Sha256::new();
+    let mut archivo = File::open(ruta)?;
+    let mut bufer = vec![0; 64 * 1024];
+    loop {
+        match archivo.read(&mut bufer)? {
+            0 => return Ok(suma.finalize().to_vec()),
+            leidos => suma.update(&bufer[..leidos]),
+        }
     }
 }
 
@@ -158,6 +216,17 @@ impl Drop for Temporal {
 mod tests {
     use super::*;
 
+    impl Originales {
+        fn guardar(&self, bytes: &[u8]) -> io::Result<Guardado> {
+            let mut recepcion = self.recibir()?;
+            // En dos partes, como llega por la red.
+            let (inicio, resto) = bytes.split_at(bytes.len() / 2);
+            recepcion.escribir(inicio)?;
+            recepcion.escribir(resto)?;
+            recepcion.terminar()
+        }
+    }
+
     struct Carpeta(PathBuf);
 
     impl Carpeta {
@@ -190,6 +259,20 @@ mod tests {
         assert_eq!(fs::read_dir(&carpeta).unwrap().count(), 1);
         let archivo = datos.0.join("originales").join(HOLA);
         assert_eq!(fs::read(archivo).unwrap(), b"hola");
+    }
+
+    #[test]
+    fn lo_que_no_termina_de_llegar_no_deja_nada() {
+        let datos = Carpeta::crear();
+        let originales = Originales::en(&datos.0);
+
+        let mut recepcion = originales.recibir().unwrap();
+        recepcion.escribir(b"ho").unwrap();
+        assert_eq!(recepcion.leer().unwrap(), b"ho");
+        assert_eq!(recepcion.tamano(), 2);
+        drop(recepcion);
+
+        assert_eq!(fs::read_dir(originales.carpeta()).unwrap().count(), 0);
     }
 
     #[test]
