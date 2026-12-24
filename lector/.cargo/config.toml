@@ -1,0 +1,5 @@
+# xberg pregunta por el repositorio de git donde está su código. Si la carpeta del usuario es uno,
+# cada commit de cualquier proyecto lo haría compilarse de nuevo, que tarda varios minutos.
+# Solo vale si cargo se corre desde esta carpeta.
+[env]
+GIT_DIR = "no-hay-git"

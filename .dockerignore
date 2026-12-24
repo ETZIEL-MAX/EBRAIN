@@ -1,0 +1,8 @@
+.env
+.git
+target
+datos
+docs
+tests
+*.dump
+originales.tgz

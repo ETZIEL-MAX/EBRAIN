@@ -1,0 +1,35 @@
+[package]
+name = "cerebro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+# El otro programa es el lector falso de las pruebas.
+default-run = "cerebro"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+encoding_rs = "0.8.44"
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+unicode-normalization = "0.1.26"
+uuid = { version = "1.29.3", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

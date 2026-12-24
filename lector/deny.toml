@@ -1,0 +1,18 @@
+# Solo licencias permisivas, más las que trae xberg. Agregar una aquí es una decisión.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+# Obliga a publicar los cambios a ese paquete, y no se le hace ninguno.
+exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]
+
+[licenses.private]
+ignore = true

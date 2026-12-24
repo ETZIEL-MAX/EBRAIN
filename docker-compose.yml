@@ -1,0 +1,113 @@
+name: cerebro
+
+# Lo que comparten los servicios que usan el programa.
+x-cerebro: &cerebro
+  image: cerebro
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-base: &base
+  CEREBRO_DB_SERVIDOR: db
+  CEREBRO_DB_PUERTO: "5432"
+  CEREBRO_DB_NOMBRE: ${CEREBRO_DB_NOMBRE:-cerebro}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${CEREBRO_CLAVE_ADMIN:?falta CEREBRO_CLAVE_ADMIN}
+      POSTGRES_DB: ${CEREBRO_DB_NOMBRE:-cerebro}
+    ports:
+      - "127.0.0.1:${CEREBRO_DB_PUERTO:-5434}:5432"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      # Por TCP: durante la primera preparación PostgreSQL solo atiende por socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Solo para cargo test. Vive en memoria, para que las pausas del disco no hagan fallar lo que mide
+  # tiempos, y se pierde al apagarla: aquí no va nada real. La clave está escrita en las pruebas.
+  db-pruebas:
+    image: pgvector/pgvector:pg17
+    profiles: [pruebas]
+    # Al terminar una prueba puede quedar una conexión a medio entrar, y borrar su base la espera.
+    command: >-
+      postgres -c fsync=off -c full_page_writes=off -c max_connections=300
+      -c authentication_timeout=5s -c max_wal_size=512MB
+    tmpfs:
+      - /var/lib/postgresql/data:size=6g
+    environment:
+      POSTGRES_PASSWORD: solo-para-pruebas
+    ports:
+      - "127.0.0.1:5435:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Corre una vez y termina. Es el único que entra como administrador.
+  preparar:
+    <<: *cerebro
+    command: ["cerebro", "preparar"]
+    restart: "no"
+    environment:
+      <<: *base
+      CEREBRO_CLAVE_ADMIN: ${CEREBRO_CLAVE_ADMIN:?falta CEREBRO_CLAVE_ADMIN}
+      CEREBRO_CLAVE_LECTOR: ${CEREBRO_CLAVE_LECTOR:?falta CEREBRO_CLAVE_LECTOR}
+      CEREBRO_CLAVE_APP: ${CEREBRO_CLAVE_APP:?falta CEREBRO_CLAVE_APP}
+      CEREBRO_CLAVE_AUDITOR: ${CEREBRO_CLAVE_AUDITOR:?falta CEREBRO_CLAVE_AUDITOR}
+      CEREBRO_CLAVE_OBRERO: ${CEREBRO_CLAVE_OBRERO:?falta CEREBRO_CLAVE_OBRERO}
+      CEREBRO_CLAVE_GESTOR: ${CEREBRO_CLAVE_GESTOR:?falta CEREBRO_CLAVE_GESTOR}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  cerebro:
+    <<: *cerebro
+    restart: unless-stopped
+    environment:
+      <<: *base
+      CEREBRO_CLAVE_LECTOR: ${CEREBRO_CLAVE_LECTOR:?falta CEREBRO_CLAVE_LECTOR}
+      CEREBRO_CLAVE_APP: ${CEREBRO_CLAVE_APP:?falta CEREBRO_CLAVE_APP}
+      CEREBRO_CLAVE_AUDITOR: ${CEREBRO_CLAVE_AUDITOR:?falta CEREBRO_CLAVE_AUDITOR}
+      CEREBRO_CLAVE_OBRERO: ${CEREBRO_CLAVE_OBRERO:?falta CEREBRO_CLAVE_OBRERO}
+      CEREBRO_HOSTS: ${CEREBRO_HOSTS:-}
+      CEREBRO_ZONA_HORARIA: ${CEREBRO_ZONA_HORARIA:-America/Mexico_City}
+      CEREBRO_CONEXIONES: ${CEREBRO_CONEXIONES:-256}
+    ports:
+      - "127.0.0.1:${CEREBRO_PUERTO:-8090}:8090"
+    volumes:
+      - originales:/datos
+    healthcheck:
+      test: ["CMD", "cerebro", "salud"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    depends_on:
+      preparar:
+        condition: service_completed_successfully
+
+  # docker compose run --rm admin <comando>
+  admin:
+    <<: *cerebro
+    profiles: [admin]
+    entrypoint: ["cerebro"]
+    environment:
+      <<: *base
+      CEREBRO_CLAVE_GESTOR: ${CEREBRO_CLAVE_GESTOR:?falta CEREBRO_CLAVE_GESTOR}
+    depends_on:
+      preparar:
+        condition: service_completed_successfully
+
+volumes:
+  db:
+  originales:
