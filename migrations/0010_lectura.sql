@@ -100,12 +100,15 @@ CREATE FUNCTION terminar_lectura(
     END
     $$;
 
--- Cuando falla algo que no es el archivo, como el disco. No cuenta como intento.
-CREATE FUNCTION aplazar_lectura(tomada uuid) RETURNS boolean
+-- Para intentarlo más tarde, después de lo que ya espera. No cuenta como intento si lo que falló
+-- no es el archivo, como la base o el disco.
+CREATE FUNCTION aplazar_lectura(tomada uuid, cuenta boolean) RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$
     BEGIN
-        UPDATE versiones SET lectura = 'pendiente', intentos = intentos - 1
+        UPDATE versiones
+        SET lectura = 'pendiente', en_cola = now(),
+            intentos = intentos - CASE WHEN cuenta THEN 0 ELSE 1 END
         WHERE id = tomada AND lectura = 'leyendo';
         RETURN FOUND;
     END
@@ -280,6 +283,6 @@ CREATE OR REPLACE FUNCTION guardar_extraccion(documento uuid, extracciones jsonb
 
 GRANT EXECUTE ON FUNCTION
     tomar_lectura(), guardar_fragmentos(uuid, uuid[], integer[], text[], text[]),
-    terminar_lectura(uuid, text, text, text, boolean, integer), aplazar_lectura(uuid),
+    terminar_lectura(uuid, text, text, text, boolean, integer), aplazar_lectura(uuid, boolean),
     devolver_lecturas(integer), guardar_extraccion(uuid, jsonb)
     TO cerebro_obrero;

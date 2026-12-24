@@ -35,6 +35,8 @@ const MEDIDAS: [(usize, usize); 8] = [
     // Aquí caben siempre 10 fichas y 5 nodos, aunque JSON escriba cada carácter con dos.
     (40, 40),
 ];
+/// De dónde está cada fragmento: una hoja o un archivo pueden tener un nombre largo.
+const UBICACION_MAXIMA: usize = 120;
 /// Del nombre de cada nodo. En la última medida va como el título.
 const NOMBRE_MAXIMO: usize = 80;
 
@@ -320,7 +322,7 @@ pub async fn abrir_fragmento(
         ajustar_fragmento(FragmentoAbierto {
             documento,
             titulo,
-            ubicacion: ubicacion_legible(&ubicacion),
+            ubicacion: recortar(&ubicacion_legible(&ubicacion), UBICACION_MAXIMA),
             fecha,
             aviso: None,
             texto,
@@ -352,7 +354,11 @@ fn ajustar_resultado(filas: &[Fila], nodos: &[NodoBreve]) -> Resultado {
                 fragmento: fila.fragmento,
                 documento: fila.documento,
                 titulo: recortar(&fila.titulo, titulo),
-                ubicacion: ubicacion_legible(&fila.ubicacion),
+                // Menos que el título, para que en la última medida sigan cabiendo todas.
+                ubicacion: recortar(
+                    &ubicacion_legible(&fila.ubicacion),
+                    (titulo * 3 / 4).min(UBICACION_MAXIMA),
+                ),
                 extracto: texto.extracto(extracto),
                 fecha: fila.fecha.clone(),
             })
@@ -410,18 +416,29 @@ pub(crate) fn como_json(valor: &impl Serialize) -> String {
     serde_json::to_string(valor).expect("son textos e identificadores")
 }
 
-/// `{"renglon": 3}` queda como «renglón 3». Sin datos es la ficha del archivo.
+/// `{"renglon": 3}` queda como «renglón 3». Sin datos es la ficha del archivo. Lo más preciso va
+/// primero, por si hay que recortar.
 fn ubicacion_legible(ubicacion: &str) -> String {
-    let partes: Vec<String> = match serde_json::from_str(ubicacion) {
-        Ok(Value::Object(datos)) => datos
-            .iter()
-            .map(|(clave, valor)| match clave.as_str() {
-                "renglon" => format!("renglón {valor}"),
-                _ => format!("{clave} {valor}"),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    const NOMBRES: [(&str, &str); 6] = [
+        ("pagina", "página"),
+        ("diapositiva", "diapositiva"),
+        ("fila", "fila"),
+        ("renglon", "renglón"),
+        ("hoja", "hoja"),
+        ("archivo", "archivo"),
+    ];
+    let datos: Value = serde_json::from_str(ubicacion).unwrap_or_default();
+    let partes: Vec<String> = NOMBRES
+        .into_iter()
+        .filter_map(|(clave, nombre)| match datos.get(clave)? {
+            // JSON escribiría esos dos con más caracteres.
+            Value::String(valor) => Some(format!(
+                "{nombre} «{}»",
+                valor.replace('"', "'").replace('\\', "/")
+            )),
+            valor => Some(format!("{nombre} {valor}")),
+        })
+        .collect();
     if partes.is_empty() {
         "ficha".to_owned()
     } else {
@@ -689,7 +706,11 @@ mod tests {
     #[test]
     fn la_ubicacion_se_lee() {
         assert_eq!(ubicacion_legible(r#"{"renglon": 3}"#), "renglón 3");
-        assert_eq!(ubicacion_legible(r#"{"pagina": 2}"#), "pagina 2");
+        assert_eq!(ubicacion_legible(r#"{"pagina": 2}"#), "página 2");
+        assert_eq!(
+            ubicacion_legible(r#"{"archivo": "a\\\"b.xlsx", "fila": 4, "hoja": "Ventas"}"#),
+            "fila 4, hoja «Ventas», archivo «a/'b.xlsx»"
+        );
         assert_eq!(ubicacion_legible("{}"), "ficha");
     }
 }

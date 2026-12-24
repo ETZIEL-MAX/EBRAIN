@@ -13,6 +13,7 @@ pub mod grafo;
 pub mod lector;
 pub mod mcp;
 pub mod nombres;
+pub mod obrero;
 pub mod originales;
 pub mod paso;
 pub mod preparar;

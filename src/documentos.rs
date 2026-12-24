@@ -223,6 +223,9 @@ pub async fn subir(
         hasta_el_paso(desde, tiempo_en_el_grafo(contexto.paso, &extracciones)).await;
     }
     tx.commit().await?;
+    if lectura == EstadoLectura::Pendiente {
+        contexto.hay_archivos.notify_one();
+    }
     Ok(Subida {
         documento,
         estado,
@@ -453,7 +456,7 @@ async fn agregar(
 /// Pasa al grafo lo que se sacó de cada fragmento. Va al final porque desde aquí hasta que esta
 /// termine esperan las demás subidas que agregan algo al grafo. Devuelve cuándo le tocó, si tenía
 /// algo que agregar.
-async fn conectar(
+pub(crate) async fn conectar(
     tx: &mut PgConnection,
     documento: Uuid,
     fragmentos: &[Uuid],

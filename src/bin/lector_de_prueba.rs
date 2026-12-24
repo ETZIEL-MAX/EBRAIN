@@ -26,6 +26,17 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        // Hasta que exista ese archivo.
+        "espera" => {
+            let (ruta, texto) = resto.split_once('\n').unwrap();
+            while !std::path::Path::new(ruta).exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            responder(
+                &[json!({ "ubicacion": { "pagina": 1 }, "texto": texto })],
+                None,
+            );
+        }
         "caete" => std::process::abort(),
         "no te encierres" => std::process::exit(3),
         "no pares" => loop {

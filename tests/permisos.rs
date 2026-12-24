@@ -844,7 +844,7 @@ async fn cada_usuario_ejecuta_solo_sus_funciones() {
         (
             "cerebro_obrero",
             &[
-                "aplazar_lectura(uuid)",
+                "aplazar_lectura(uuid,boolean)",
                 "devolver_lecturas(integer)",
                 "guardar_extraccion(uuid,jsonb)",
                 "guardar_fragmentos(uuid,uuid[],integer[],text[],text[])",

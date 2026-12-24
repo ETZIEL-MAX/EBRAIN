@@ -6,7 +6,9 @@ use anyhow::{Context, anyhow, bail};
 use cerebro::administracion::{Administracion, CambiosDeArea, Lista, NuevaArea, NuevoSujeto, Rol};
 use cerebro::config::Config;
 use cerebro::contexto::Contexto;
-use cerebro::{api, preparar, servidor};
+use cerebro::lector::Lector;
+use cerebro::obrero::Obrero;
+use cerebro::{api, obrero, preparar, servidor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -280,6 +282,8 @@ async fn servir(config: &Config) -> anyhow::Result<()> {
         contexto.originales.carpeta().display()
     );
     println!("Cerebro atendiendo en http://{}", config.escucha);
+    let lector = Lector::nuevo(config.lector.clone(), obrero::LIMITE);
+    tokio::spawn(Obrero::nuevo(contexto.clone(), lector).siempre());
     servidor::atender(puerta, api::rutas(contexto), config).await;
     Ok(())
 }

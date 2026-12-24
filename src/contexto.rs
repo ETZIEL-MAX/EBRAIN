@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use axum::extract::FromRef;
+use tokio::sync::Notify;
 
 use crate::auditoria::Registro;
 use crate::config::Config;
@@ -26,6 +27,8 @@ pub struct Contexto {
     pub procesos: Turnos,
     /// Para usar una conexión de lectura después de validar el token.
     pub lecturas: Lecturas,
+    /// Avisa al obrero que hay algo nuevo por leer.
+    pub hay_archivos: Arc<Notify>,
     pub zona_horaria: String,
     /// Nombres públicos con los que se puede llegar a `/mcp`.
     pub hosts: Arc<[String]>,
@@ -48,6 +51,7 @@ impl Contexto {
             subidas: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(8, 0)),
             procesos: Turnos::por_sujeto(cupo(1, 0)).en_total(cupo(2, 6)),
             lecturas: Lecturas::nuevas(),
+            hay_archivos: Arc::default(),
             zona_horaria: config.zona_horaria.clone(),
             hosts: config.hosts.as_slice().into(),
             espera_cuerpo: config.espera_cuerpo,

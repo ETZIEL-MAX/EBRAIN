@@ -5,6 +5,7 @@ use std::ops::Range;
 use serde_json::{Value, json};
 
 use crate::grafo::{ENLACE_CON_CORCHETES, enlaces};
+use crate::lector::Parte;
 
 /// Al abrir un fragmento, la respuesta tiene hasta 800 tokens, de 3 caracteres. Lo que sobra es
 /// para el título, los demás datos y lo que JSON escribe con dos caracteres.
@@ -40,6 +41,28 @@ pub fn fragmentar(texto: &str) -> Vec<Fragmento> {
         resto = siguiente;
     }
     fragmentos
+}
+
+/// Lo mismo con cada parte de un archivo, sin juntar nunca dos: así, lo que se encuentra dice en
+/// qué página está. El renglón es dentro de su parte.
+pub fn fragmentar_partes(partes: &[Parte]) -> Vec<Fragmento> {
+    let de_una = |parte: &Parte| {
+        let fragmentos = fragmentar(&parte.texto);
+        let basta = fragmentos.len() == 1 && !parte.ubicacion.is_empty();
+        let lugar = parte.ubicacion.clone();
+        fragmentos.into_iter().map(move |mut fragmento| {
+            let mut ubicacion = lugar.clone();
+            if !basta && let Some(renglon) = fragmento.ubicacion.get("renglon") {
+                ubicacion.insert("renglon".to_owned(), renglon.clone());
+            }
+            fragmento.ubicacion = ubicacion.into();
+            fragmento
+        })
+    };
+    (1..)
+        .zip(partes.iter().flat_map(de_una))
+        .map(|(orden, fragmento)| Fragmento { orden, ..fragmento })
+        .collect()
 }
 
 /// Dónde empieza lo que no son espacios.
