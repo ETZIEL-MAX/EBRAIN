@@ -20,6 +20,18 @@ tokio = { version = "1.55.0", features = ["rt"] }
 xberg = { version = "=1.5.5", default-features = false, features = ["archives", "email", "excel", "html", "office", "pdf", "tokio-runtime", "xml"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"
+rustix = { version = "1.1.7", features = ["process"] }
+seccompiler = "0.5.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[features]
+# Deja intentar lo prohibido, para probar el encierro. Nunca en el programa que se entrega.
+ensayo = []
+
 [profile.dev]
 debug = false
 opt-level = 1
